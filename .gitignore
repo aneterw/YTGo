@@ -1,0 +1,21 @@
+# Build outputs / binaries (released as GitHub Release assets instead)
+biligo.exe
+genicon.exe
+*.syso
+*.exe~
+libmpv-2.dll
+vlc-help.txt
+
+dist/
+dist-biligo-portable.zip
+
+# Local runtime data / editor caches
+.DS_Store
+Thumbs.db
+*.log
+
+# Stray yt-dlp / mpv download artifacts (never commit these)
+*.mp4
+*.m4a
+*.part
+*.part.*

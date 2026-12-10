@@ -1,0 +1,1634 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+
+	"ytgo/internal/config"
+	"ytgo/internal/mpv"
+	"ytgo/internal/storage"
+	"ytgo/internal/yt"
+)
+
+type PlaybackMode int
+
+const (
+	PlaybackInternal PlaybackMode = iota
+	PlaybackExternalMPV
+)
+
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const youtubeReferer = "https://www.youtube.com"
+
+type PlayerService struct {
+	mpv             *mpv.MPV
+	currentURL      string
+	currentVideoID  string
+	currentPage     int
+	originPage      string
+	playbackMode    PlaybackMode
+	externalCmd     *exec.Cmd
+	// externalIdle is true when the external mpv was launched in idle mode
+	// (window open, no file loaded) so it can appear instantly; the stream is
+	// then pushed to it via IPC. ipcPipe/ipcConn hold that IPC channel.
+	externalIdle bool
+	ipcPipe      string
+	ipcConn      *os.File
+	streamIdx       int
+	streamList      []yt.SelectedStream
+	audioCandidates []yt.Format
+	cdAttempts      int
+	lastError       error
+	playMu          sync.Mutex
+	mainHWND        uintptr
+	videoAreaFx, videoAreaFy, videoAreaFw, videoAreaFh float64
+	videoAreaSet                                       bool
+	embedFollowMu  sync.Mutex
+	embedFollow    bool
+	embedFollowGen int
+	mpvFullscreen bool
+	playGen       uint64
+	page          *mygo.Page
+	uiPlayerOpen  bool
+	audioDelay    float64 // seconds, clamped to ±10
+
+	subMu   sync.Mutex
+	subTracks []yt.Subtitle  // one preferred track per language
+	subFiles  map[string]string // language -> local .vtt path (fetched)
+	subText map[string]string // language -> WebVTT text (direct GET)
+	subDir  string
+	subCur  string // currently selected language
+
+	cookieFileMu   sync.Mutex
+	cookieFile     string
+	cookieFileReady bool
+}
+
+// audioDelayLimit bounds manual audio-delay adjustment (sync correction).
+const audioDelayLimit = 10.0 // seconds
+const audioDelayStep  = 0.1  // 100ms per keypress / slider tick
+
+// Subtitle languages fetched by the "one-key" selection download. Manual subs
+// use manualSubLangs; auto (AI) captions use autoSubLangs. Tune as needed.
+var (
+	manualSubLangs = []string{"zh-Hant", "en", "ja"}
+	autoSubLangs   = []string{"zh-Hant", "en", "ja", "es"}
+)
+
+// subLangNames gives a friendly display name per language code.
+var subLangNames = map[string]string{
+	"zh-Hant": "繁體中文",
+	"zh-TW":   "繁體中文",
+	"zh-Hans": "簡體中文",
+	"zh-CN":   "簡體中文",
+	"en":      "English",
+	"ja":      "日本語",
+	"es":      "Español",
+}
+
+func (p *PlayerService) SetPage(page *mygo.Page) {
+	p.page = page
+}
+
+func NewPlayerService() (*PlayerService, error) {
+	cfg, _ := config.Load()
+	return &PlayerService{
+		playbackMode: parsePlaybackMode(cfg.PlaybackMode),
+	}, nil
+}
+
+func (p *PlayerService) ensureMPV() (*mpv.MPV, error) {
+	if p.mpv != nil {
+		return p.mpv, nil
+	}
+	m, err := mpv.Create()
+	if err != nil {
+		return nil, err
+	}
+	cfg, _ := config.Load()
+	_ = m.SetOptionString("vo", cfg.VORenderer)
+	hwdec := cfg.Hwdec
+	if hwdec == "" {
+		hwdec = "d3d11va-copy"
+	}
+	_ = m.SetOptionString("hwdec", hwdec)
+	_ = m.SetOptionFlag("keep-open", true)
+	_ = m.SetOptionFlag("idle", true)
+	_ = m.SetOptionFlag("input-default-bindings", true)
+	_ = m.SetOptionFlag("input-vo-keyboard", true)
+	_ = m.SetOptionFlag("osc", true)
+	_ = m.SetOptionString("osc-window-controls", "no")
+	_ = m.SetOptionString("user-agent", browserUA)
+	_ = m.SetOptionString("referrer", youtubeReferer)
+	_ = m.SetOptionString("volume", strconv.FormatFloat(cfg.Volume, 'f', -1, 64))
+	_ = m.SetOptionFlag("mute", false)
+	_ = m.SetOptionString("ytdl", "no")
+	_ = m.SetOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+	_ = m.SetOptionString("demuxer-max-bytes", "50MiB")
+	_ = m.SetOptionString("ao", "wasapi")
+	_ = m.SetOptionString("force-window", "yes")
+	_ = m.SetOptionString("ontop", "no")
+	_ = m.SetOptionString("title", mpvWindowTitle)
+	// Subtitle styling — mirrors the user's mpv.conf (50% translucent black box).
+	_ = m.SetOptionString("sub-font", "LXGW WenKai GB Screen")
+	_ = m.SetOptionString("sub-font-size", "44")
+	_ = m.SetOptionFlag("sub-bold", true)
+	_ = m.SetOptionString("sub-color", "#FF60DF0C")
+	_ = m.SetOptionString("sub-border-size", "1.5")
+	_ = m.SetOptionString("sub-border-color", "#FF000000")
+	_ = m.SetOptionString("sub-border-style", "background-box")
+	_ = m.SetOptionString("sub-back-color", "#80000000")
+	_ = m.SetOptionString("sub-shadow-offset", "0")
+	_ = m.SetOptionString("sub-shadow-color", "#80000000")
+	_ = m.SetOptionString("sub-pos", "95")
+	_ = m.SetOptionString("sub-align-x", "center")
+	_ = m.SetOptionString("sub-align-y", "bottom")
+	_ = m.SetOptionString("sub-margin-y", "10")
+	if err := m.Initialize(); err != nil {
+		m.Destroy()
+		return nil, err
+	}
+	_ = m.Command("keybind", "MBTN_LEFT_DBL", "ignore")
+	_ = m.Command("keybind", "ESC", "script-message ytgo-escape")
+	_ = m.Command("keybind", "q", "ignore")
+	_ = m.Command("keybind", "f", "ignore")
+	_ = m.Command("set", "mute", "no")
+	_ = m.SetVolume(cfg.Volume)
+	_ = m.Command("keybind", "MBTN_LEFT", "cycle pause")
+	// Left/right arrows seek; up/down adjust volume. (Audio-delay is done via
+	// its own slider, not the arrows, so they don't fight the sliders.)
+	_ = m.Command("keybind", "LEFT", "seek -10")
+	_ = m.Command("keybind", "RIGHT", "seek 10")
+	_ = m.Command("keybind", "UP", "add volume 5")
+	_ = m.Command("keybind", "DOWN", "add volume -5")
+	go p.watchMPVEvents(m)
+	p.mpv = m
+	return m, nil
+}
+
+func (p *PlayerService) watchMPVEvents(m *mpv.MPV) {
+	for {
+		ev := m.WaitEvent(0.5)
+		if ev == nil {
+			continue
+		}
+		if ev.Type() == mpv.EventShutdown {
+			return
+		}
+		if ev.Type() != mpv.EventClientMessage {
+			continue
+		}
+		args := ev.ClientMessageArgs()
+		if len(args) == 0 {
+			continue
+		}
+		switch args[0] {
+		case "ytgo-escape":
+			p.embedFollowMu.Lock()
+			open := p.uiPlayerOpen
+			p.embedFollowMu.Unlock()
+			if !open || p.page == nil {
+				continue
+			}
+			if _, err := p.page.Eval("if (window.closePlayer) window.closePlayer();"); err != nil {
+				log.Printf("[player] failed to forward ESC to UI: %v", err)
+			}
+		}
+	}
+}
+
+// nudgeAudioDelay shifts the audio-delay by one 100ms step in the given
+// direction (sign -1 or +1) and applies it to the active player.
+func (p *PlayerService) nudgeAudioDelay(sign int) {
+	next := p.audioDelay + float64(sign)*audioDelayStep
+	if err := p.setAudioDelayClamped(next); err != nil {
+		log.Printf("[player] audio-delay nudge failed: %v", err)
+	}
+}
+
+func parsePlaybackMode(s string) PlaybackMode {
+	switch s {
+	case "mpv", "vlc":
+		return PlaybackExternalMPV
+	default:
+		return PlaybackInternal
+	}
+}
+
+func (p *PlayerService) SetPlaybackMode(mode PlaybackMode) {
+	p.playbackMode = mode
+}
+
+func (p *PlayerService) SetMainHWND(h uintptr) {
+	p.mainHWND = h
+}
+
+func (p *PlayerService) EmbedVideoArea(fx, fy, fw, fh float64) {
+	p.embedFollowMu.Lock()
+	p.videoAreaFx, p.videoAreaFy, p.videoAreaFw, p.videoAreaFh = fx, fy, fw, fh
+	p.videoAreaSet = true
+	if !p.embedFollow {
+		p.embedFollow = true
+		p.embedFollowGen++
+		gen := p.embedFollowGen
+		mainHWND := p.mainHWND
+		go p.embedFollowLoop(gen, mainHWND)
+	}
+	p.embedFollowMu.Unlock()
+}
+
+func (p *PlayerService) currentPlayGen() uint64 {
+	p.embedFollowMu.Lock()
+	defer p.embedFollowMu.Unlock()
+	return p.playGen
+}
+
+func (p *PlayerService) currentVideoArea(mainHWND, hwnd uintptr) (int32, int32, int32, int32) {
+	if p.mpvFullscreen {
+		return fullscreenScreen(hwnd, mainHWND)
+	}
+	if p.videoAreaSet {
+		return videoAreaScreen(mainHWND, p.videoAreaFx, p.videoAreaFy, p.videoAreaFw, p.videoAreaFh)
+	}
+	return videoRegionScreen(mainHWND)
+}
+
+func (p *PlayerService) embedFollowLoop(gen int, mainHWND uintptr) {
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		<-ticker.C
+		p.embedFollowMu.Lock()
+		if gen != p.embedFollowGen || !p.embedFollow {
+			p.embedFollowMu.Unlock()
+			return
+		}
+		hwnd := findMPVWindow()
+		left, top, w, h := p.currentVideoArea(mainHWND, hwnd)
+		full := p.mpvFullscreen
+		p.embedFollowMu.Unlock()
+		if hwnd != 0 {
+			repositionMPVWindow(hwnd, left, top, w, h, full)
+		}
+	}
+}
+
+func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64, page int) error {
+	p.playMu.Lock()
+	defer p.playMu.Unlock()
+
+	t0 := time.Now()
+
+	p.embedFollowMu.Lock()
+	p.playGen++
+	p.embedFollowMu.Unlock()
+
+	if p.ipcConn != nil {
+		_ = p.ipcConn.Close()
+		p.ipcConn = nil
+	}
+	if p.externalCmd != nil && p.externalCmd.Process != nil {
+		_ = p.externalCmd.Process.Kill()
+	}
+	p.externalCmd = nil
+	p.externalIdle = false
+	p.ipcPipe = ""
+
+	cfg, _ := config.Load()
+	cookies := configCookies(cfg)
+
+	p.currentVideoID = videoID
+	p.currentPage = page
+	p.originPage = fmt.Sprintf("https://www.youtube.com/watch?v=%s", videoID)
+	p.streamIdx = 0
+	p.cdAttempts = 0
+
+	mode := parsePlaybackMode(cfg.PlaybackMode)
+	p.playbackMode = mode
+
+	if mode == PlaybackExternalMPV {
+		// Open the mpv window instantly (idle) so it appears before the stream
+		// is resolved; the stream is pushed in via IPC once the URL is ready.
+		if err := p.openExternalIdle(); err != nil {
+			log.Printf("[player] idle mpv launch failed, will use direct-launch fallback: %v", err)
+			p.externalIdle = false
+		} else {
+			p.externalIdle = true
+		}
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		info, err := yt.GetVideoInfo(ctx, videoID, cookies)
+		if err != nil {
+			lastErr = err
+			if isUnavailableVideo(err) {
+				break
+			}
+			time.Sleep(400 * time.Millisecond)
+			continue
+		}
+
+		// While the stream loads (often ~10s for yt-dlp), index the subtitle
+		// tracks (free — URLs already in the video info) and pre-fetch just the
+		// top one so subtitle selection in the internal player is quick.
+		if mode == PlaybackInternal {
+			p.indexSubtitles(context.Background(), info)
+		}
+
+		var sl []yt.SelectedStream
+		if info.IsLive {
+			// Live is a special case: the default web client's format list is
+			// video-only (no audio). A mobile client returns combined
+			// video+audio (muxed) formats — play the highest-res combined
+			// tier, whose single stream carries both picture and sound. The
+			// embedded mpv plays that reliably; a separate second live source
+			// does not attach. VOD is intentionally left on the path below.
+			if alt, aerr := yt.GetVideoInfoClient(ctx, videoID, cookies, "android"); aerr == nil && yt.HasAudio(alt) {
+				sl, err = p.buildStreamList(alt, cfg)
+				log.Printf("[player] live: android-client combined tiers (%d)", len(sl))
+			}
+			if len(sl) == 0 {
+				// Secondary fallback: separate video+audio URLs ("-f bv+ba/b -g").
+				// External mpv merges them via --audio-file; the embedded player
+				// may not attach a second live source.
+				if su, uerr := yt.GetStreamURLs(ctx, videoID, cookies, 0); uerr == nil && su.VideoURL != "" {
+					sl = []yt.SelectedStream{{
+						VideoID:      info.ID,
+						Title:        info.Title,
+						Duration:     info.Duration,
+						VideoURL:     su.VideoURL,
+						AudioURL:     su.AudioURL,
+						VideoCodec:   "auto",
+						IsDASH:       su.AudioURL != "",
+						AudioFileMerge: su.AudioURL != "",
+					}}
+					log.Printf("[player] live: separate video+audio via selector (audio=%v)", su.AudioURL != "")
+				}
+			}
+		} else {
+			// VOD: choose quality tiers from the format list (unchanged path).
+			sl, err = p.buildStreamList(info, cfg)
+		}
+		if len(sl) == 0 {
+			if err == nil {
+				err = fmt.Errorf("no playable streams")
+			}
+			lastErr = err
+			break
+		}
+		p.streamList = sl
+		p.streamIdx = 0
+		log.Printf("[player] stream list built in %s (%d streams)", time.Since(t0), len(sl))
+
+		if err := p.verifyStream(ctx, attempt); err != nil {
+			lastErr = err
+			continue
+		}
+		if err := p.playCurrentStream(ctx); err != nil {
+			lastErr = err
+			continue
+		}
+		if mode == PlaybackInternal {
+			p.embedFollowMu.Lock()
+			p.uiPlayerOpen = true
+			p.embedFollowMu.Unlock()
+			// Turn the reliable ASR (original) subtitle ON by default. The user
+			// can switch languages (fetched on demand) or turn it off.
+			go p.autoEnableSubtitle(context.Background(), info)
+		}
+		return nil
+	}
+
+	if lastErr != nil {
+		// We opened an idle mpv window but never loaded a video; close it so a
+		// stray empty window doesn't linger.
+		if p.externalIdle {
+			p.shutdownExternal()
+		}
+		if isUnavailableVideo(lastErr) {
+			return fmt.Errorf("影片無效或已被移除")
+		}
+		return lastErr
+	}
+	return nil
+}
+
+func configCookies(cfg *config.Config) map[string]string {
+	cookies := make(map[string]string)
+	for k, v := range cfg.CookiesAll {
+		if v != "" {
+			cookies[k] = v
+		}
+	}
+	return cookies
+}
+
+func (p *PlayerService) buildStreamList(info *yt.VideoInfo, cfg *config.Config) ([]yt.SelectedStream, error) {
+	videoFormats := make([]yt.Format, 0)
+	audioFormats := make([]yt.Format, 0)
+	muxedFormats := make([]yt.Format, 0) // video + audio in a single file
+	for i := range info.Formats {
+		f := &info.Formats[i]
+		if f.HasVideo && f.HasAudio {
+			muxedFormats = append(muxedFormats, *f)
+		} else if f.HasVideo && !f.HasAudio {
+			videoFormats = append(videoFormats, *f)
+		} else if f.HasAudio && !f.HasVideo {
+			audioFormats = append(audioFormats, *f)
+		}
+	}
+
+	if info.IsLive {
+		log.Printf("[player][live] %s: %d raw fmts | muxed=%d video-only=%d audio-only=%d",
+			info.ID, len(info.Formats), len(muxedFormats), len(videoFormats), len(audioFormats))
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			log.Printf("    fmt=%s %q v=%q a=%q %dx%d proto=%s dash=%v",
+				f.FormatID, f.FormatNote, f.VCodec, f.ACodec, f.Width, f.Height, f.Protocol, f.IsDASH)
+		}
+	}
+
+	// Live streams deliver audio+video in a single combined stream (HLS), not
+	// the video-only + audio-only DASH split used for VOD. Picking a video-only
+	// tier for a live silently drops the sound, so force the combined tiers.
+	if info.IsLive && len(muxedFormats) > 0 {
+		videoFormats = muxedFormats
+	}
+
+	// Fall back to combined (video+audio) formats when there are no
+	// separate DASH streams.
+	if len(videoFormats) == 0 && len(muxedFormats) > 0 {
+		videoFormats = muxedFormats
+	}
+
+	if len(videoFormats) == 0 {
+		return nil, fmt.Errorf("no video streams")
+	}
+
+	internal := p.playbackMode == PlaybackInternal
+	sortFormats(videoFormats, cfg.PreferQuality, cfg.PreferCodec, cfg.AllowAkam)
+	sortAudioFormats(audioFormats, cfg.AllowAkam)
+	p.audioCandidates = audioFormats
+
+	var topAudio yt.Format
+	if len(audioFormats) > 0 {
+		topAudio = audioFormats[0]
+	}
+
+	// One entry per distinct video quality tier (dedup by resolution + codec).
+	seen := map[string]bool{}
+	streams := make([]yt.SelectedStream, 0, len(videoFormats))
+	for i := range videoFormats {
+		v := videoFormats[i]
+		key := fmt.Sprintf("%dx%d-%s", v.Width, v.Height, v.VCodec)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		// A combined (video+audio) format carries its own audio codec; a
+		// separate DASH tier gets the audio from topAudio.
+		audioCodec := topAudio.ACodec
+		if v.HasAudio && audioCodec == "" {
+			audioCodec = v.ACodec
+		}
+		streams = append(streams, yt.SelectedStream{
+			VideoID:    info.ID,
+			Title:      info.Title,
+			Duration:   info.Duration,
+			VideoURL:   v.URL,
+			AudioURL:   topAudio.URL,
+			Width:      v.Width,
+			Height:     v.Height,
+			VideoCodec: v.VCodec,
+			AudioCodec: audioCodec,
+			IsDASH:     v.IsDASH || topAudio.IsDASH,
+		})
+	}
+
+	// Cap the retry list to a few tiers.
+	const maxTiers = 8
+	if len(streams) > maxTiers {
+		streams = streams[:maxTiers]
+	}
+
+	// Highest resolution first, then most-compatible codec. The bundled libmpv
+	// is a full build (decodes AV1/HEVC), so resolution is the top priority in
+	// both internal and external modes.
+	sort.SliceStable(streams, func(i, j int) bool {
+		if streams[i].Height != streams[j].Height {
+			return streams[i].Height > streams[j].Height
+		}
+		return codecCompatRank(streams[i].VideoCodec) < codecCompatRank(streams[j].VideoCodec)
+	})
+
+	// A top tier without audio means no sound. If some lower tier has audio,
+	// promote it to the front so the video actually has sound.
+	hasAudio := func(s yt.SelectedStream) bool { return s.AudioCodec != "" || s.AudioURL != "" }
+	if len(streams) > 0 && !hasAudio(streams[0]) {
+		for i := range streams {
+			if hasAudio(streams[i]) {
+				streams[0], streams[i] = streams[i], streams[0]
+				break
+			}
+		}
+	}
+
+	// Alternate audio URLs for runtime fallback.
+	var altAudio []string
+	for _, a := range audioFormats {
+		if a.URL != "" {
+			altAudio = append(altAudio, a.URL)
+		}
+	}
+	for i := range streams {
+		streams[i].AudioBackup = append([]string{}, altAudio...)
+	}
+
+	log.Printf("[player] built %d tiers; top=%dx%d v=%s audio=%q altAudio=%d (live=%v internal=%v)",
+		len(streams), streams[0].Width, streams[0].Height, streams[0].VideoCodec, streams[0].AudioCodec, len(streams[0].AudioBackup), info.IsLive, internal)
+	return streams, nil
+}
+
+func sortFormats(formats []yt.Format, preferQuality int, preferCodec string, allowAkam bool) {
+	codecRank := func(codec string) int {
+		c := strings.ToLower(codec)
+		switch {
+		case strings.Contains(c, "av01"), strings.Contains(c, "av1"):
+			return 0
+		case strings.Contains(c, "hev1"), strings.Contains(c, "h265"):
+			return 1
+		case strings.Contains(c, "avc1"), strings.Contains(c, "h264"):
+			return 2
+		default:
+			return 3
+		}
+	}
+
+	isAkam := func(u string) bool {
+		lu := strings.ToLower(u)
+		return strings.Contains(lu, "googlevideo.com") && (strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
+	}
+
+	sort.SliceStable(formats, func(i, j int) bool {
+		fi, fj := formats[i], formats[j]
+		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
+		if akami != akamj {
+			if allowAkam {
+				return akami
+			}
+			return !akami
+		}
+		heightDiffI := abs(fi.Height - preferQuality)
+		heightDiffJ := abs(fj.Height - preferQuality)
+		if heightDiffI != heightDiffJ {
+			return heightDiffI < heightDiffJ
+		}
+		ri, rj := codecRank(fi.VCodec), codecRank(fj.VCodec)
+		if ri != rj {
+			return ri < rj
+		}
+		return fi.Bandwidth > fj.Bandwidth
+	})
+}
+
+func sortAudioFormats(formats []yt.Format, allowAkam bool) {
+	isAkam := func(u string) bool {
+		lu := strings.ToLower(u)
+		return strings.Contains(lu, "googlevideo.com") && (strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
+	}
+
+	codecPref := func(c string) int {
+		cl := strings.ToLower(c)
+		if strings.Contains(cl, "opus") { return 0 }
+		if strings.Contains(cl, "aac") || strings.Contains(cl, "mp4a") { return 1 }
+		return 2
+	}
+
+	sort.SliceStable(formats, func(i, j int) bool {
+		fi, fj := formats[i], formats[j]
+		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
+		if akami != akamj {
+			if allowAkam {
+				return akami
+			}
+			return !akami
+		}
+		if codecPref(fi.ACodec) != codecPref(fj.ACodec) {
+			return codecPref(fi.ACodec) < codecPref(fj.ACodec)
+		}
+		return fi.Bandwidth > fj.Bandwidth
+	})
+}
+
+func codecCompatRank(codecs string) int {
+	c := strings.ToLower(codecs)
+	switch {
+	case strings.Contains(c, "avc1"), strings.Contains(c, "h264"):
+		return 0
+	case strings.Contains(c, "hev1"), strings.Contains(c, "h265"):
+		return 1
+	case strings.Contains(c, "av01"), strings.Contains(c, "av1"):
+		return 2
+	default:
+		return 3
+	}
+}
+
+func abs(x int) int {
+	if x < 0 { return -x }
+	return x
+}
+
+func (p *PlayerService) verifyStream(ctx context.Context, audioOffset int) error {
+	if len(p.streamList) == 0 {
+		return fmt.Errorf("no streams")
+	}
+
+	audioURL := findProbedURL(ctx, p.audioCandidates, audioOffset)
+
+	for i, s := range p.streamList {
+		if u := probeVideo(ctx, s); u != "" {
+			s.VideoURL = u
+			s.AudioURL = audioURL
+			p.streamList[i] = s
+			p.streamIdx = i
+			return nil
+		}
+	}
+
+	p.streamList[0].AudioURL = audioURL
+	p.streamIdx = 0
+	return nil
+}
+
+func probeVideo(ctx context.Context, s yt.SelectedStream) string {
+	if fastProbe(ctx, s.VideoURL) {
+		return s.VideoURL
+	}
+	for _, b := range s.VideoBackup {
+		if fastProbe(ctx, b) {
+			return b
+		}
+	}
+	return ""
+}
+
+func fastProbe(ctx context.Context, urlStr string) bool {
+	if urlStr == "" {
+		return false
+	}
+	client := yt.NewClient()
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := client.R().
+		SetContext(probeCtx).
+		SetHeader("Range", "bytes=0-2047").
+		Get(urlStr)
+	if err != nil {
+		return false
+	}
+	return resp.StatusCode() == 200 || resp.StatusCode() == 206
+}
+
+func findProbedURL(ctx context.Context, audios []yt.Format, offset int) string {
+	for idx := offset; idx < len(audios); idx++ {
+		a := audios[idx]
+		if u := a.URL; u != "" && fastProbe(ctx, u) {
+			return u
+		}
+	}
+	return ""
+}
+
+func isUnavailableVideo(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "Video unavailable") ||
+		strings.Contains(err.Error(), "404") ||
+		strings.Contains(err.Error(), "已被移除") ||
+		strings.Contains(err.Error(), "does not exist")
+}
+
+func (p *PlayerService) playCurrentStream(ctx context.Context) error {
+	if p.streamIdx >= len(p.streamList) {
+		return fmt.Errorf("exhausted all streams, last error: %v", p.lastError)
+	}
+
+	stream := p.streamList[p.streamIdx]
+	p.currentURL = stream.VideoURL
+
+	var err error
+	switch p.playbackMode {
+	case PlaybackInternal:
+		err = p.playInternal(stream)
+	case PlaybackExternalMPV:
+		if p.externalIdle {
+			// The mpv window is already open (idle); push the stream in via IPC
+			// so it appears instantly. If IPC fails, fall back to a direct launch.
+			if ferr := p.feedExternalStream(stream); ferr == nil {
+				err = nil
+			} else {
+				log.Printf("[player] IPC feed failed (%v); falling back to direct launch", ferr)
+				p.shutdownExternal()
+				err = p.playExternal("mpv", stream)
+			}
+		} else {
+			err = p.playExternal("mpv", stream)
+		}
+	}
+
+	if err != nil {
+		p.lastError = err
+		return p.tryNextStream(ctx)
+	}
+
+	p.cdAttempts = 0
+	return nil
+}
+
+func (p *PlayerService) playInternal(stream yt.SelectedStream) error {
+	m, err := p.ensureMPV()
+	if err != nil {
+		return err
+	}
+	cfg, _ := config.Load()
+	_ = m.Command("set", "mute", "no")
+	_ = m.SetVolume(cfg.Volume)
+	if stream.IsDASH && stream.AudioURL != "" {
+		t0 := time.Now()
+		if err := m.Command("loadfile", stream.VideoURL, "replace"); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			idle, err := m.GetPropertyFlag("idle")
+			if err == nil && !idle {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		gen := p.currentPlayGen()
+		go p.embedNow(gen)
+		if err := m.Command("audio-add", stream.AudioURL, "select"); err != nil {
+			return err
+		}
+		log.Printf("[player] stream ready in %s", time.Since(t0))
+		go func(mp *mpv.MPV) {
+			time.Sleep(3 * time.Second)
+			if v, err := mp.GetPropertyString("hwdec-current"); err == nil {
+				log.Printf("[player] hwdec-current=%s", v)
+			}
+		}(m)
+		return nil
+	}
+	if err := m.Play(stream.VideoURL); err != nil {
+		return err
+	}
+	gen := p.currentPlayGen()
+	go p.embedNow(gen)
+	return nil
+}
+
+func (p *PlayerService) embedNow(gen uint64) {
+	p.embedFollowMu.Lock()
+	if gen != p.playGen {
+		p.embedFollowMu.Unlock()
+		return
+	}
+	set := p.videoAreaSet
+	fx, fy, fw, fh := p.videoAreaFx, p.videoAreaFy, p.videoAreaFw, p.videoAreaFh
+	full := p.mpvFullscreen
+	p.embedFollowMu.Unlock()
+	mainHWND := p.mainHWND
+	if !embedMPVWindow(mainHWND, set, fx, fy, fw, fh) {
+		return
+	}
+	p.embedFollowMu.Lock()
+	stale := gen != p.playGen
+	p.embedFollowMu.Unlock()
+	if stale {
+		hideMPVWindow()
+		return
+	}
+	if full {
+		if hwnd := findMPVWindow(); hwnd != 0 {
+			fullscreenMPVWindow(hwnd, mainHWND)
+		}
+	}
+}
+
+// resolvePlayerPath finds the external player executable, preferring the
+// user-configured path, then auto-detection, then a bare name on PATH.
+func (p *PlayerService) resolvePlayerPath(cfg *config.Config, playerName string) string {
+	playerPath := cfg.MpvPath
+	if playerPath == "" {
+		playerPath = cfg.PlayerPath
+	}
+	if bare := playerPath == "" || (!strings.ContainsRune(playerPath, '\\') && !strings.ContainsRune(playerPath, '/')); bare {
+		if found, err := FindPlayerExecutable(playerName); err == nil {
+			playerPath = found
+		} else if playerPath == "" {
+			playerPath = playerName
+		}
+	}
+	return playerPath
+}
+
+// openExternalIdle launches the external mpv in idle mode so its window appears
+// instantly; the actual stream is pushed later via IPC (feedExternalStream).
+func (p *PlayerService) openExternalIdle() error {
+	cfg, _ := config.Load()
+	playerPath := p.resolvePlayerPath(cfg, "mpv")
+
+	args := []string{
+		"--idle",
+		"--force-window",
+		"--user-agent=" + browserUA,
+		"--referrer=" + youtubeReferer,
+	}
+	if pipe := ipcEndpoint(); pipe != "" {
+		args = append(args, "--input-ipc-server="+pipe)
+		p.ipcPipe = pipe
+	}
+	if cfg.PlayerArgs != "" {
+		args = append(args, strings.Fields(cfg.PlayerArgs)...)
+	}
+
+	cmd := exec.Command(playerPath, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start %q: %w", playerPath, err)
+	}
+	p.externalCmd = cmd
+	return nil
+}
+
+// feedExternalStream pushes a resolved stream to the already-open idle mpv via
+// its IPC channel: load the video, attach a separate DASH audio track, and make
+// sure sound is audible.
+func (p *PlayerService) feedExternalStream(stream yt.SelectedStream) error {
+	if p.ipcConn == nil {
+		conn, err := connectIPC(p.ipcPipe)
+		if err != nil {
+			return err
+		}
+		p.ipcConn = conn
+	}
+	if err := p.sendIPC("loadfile", stream.VideoURL, "replace"); err != nil {
+		return err
+	}
+	if stream.IsDASH && stream.AudioURL != "" {
+		_ = p.sendIPC("audio-add", stream.AudioURL, "select")
+	}
+	_ = p.sendIPC("set", "mute", "no")
+	return nil
+}
+
+func (p *PlayerService) sendIPC(cmd string, args ...string) error {
+	if p.ipcConn == nil {
+		return fmt.Errorf("mpv IPC not connected")
+	}
+	payload, err := json.Marshal(map[string]any{"command": append([]string{cmd}, args...)})
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	_, err = p.ipcConn.Write(payload)
+	return err
+}
+
+// shutdownExternal closes the IPC channel and stops the external process.
+func (p *PlayerService) shutdownExternal() {
+	if p.ipcConn != nil {
+		_ = p.ipcConn.Close()
+		p.ipcConn = nil
+	}
+	if p.externalCmd != nil && p.externalCmd.Process != nil {
+		_ = p.externalCmd.Process.Kill()
+	}
+	p.externalCmd = nil
+	p.externalIdle = false
+}
+
+// playExternal is the fallback: launch the external player directly with the
+// URL as an argument (used when the idle/IPC path is unavailable).
+func (p *PlayerService) playExternal(playerName string, stream yt.SelectedStream) error {
+	cfg, _ := config.Load()
+	playerPath := p.resolvePlayerPath(cfg, playerName)
+
+	args := []string{
+		"--user-agent=" + browserUA,
+		"--referrer=" + youtubeReferer,
+	}
+	if cfg.PlayerArgs != "" {
+		args = append(args, strings.Fields(cfg.PlayerArgs)...)
+	}
+	args = append(args, stream.VideoURL)
+	if stream.IsDASH && stream.AudioURL != "" {
+		args = append(args, "--audio-file="+stream.AudioURL)
+	}
+
+	cmd := exec.Command(playerPath, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	p.externalCmd = cmd
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start %s at %q: %w", playerName, playerPath, err)
+	}
+	return nil
+}
+
+func (p *PlayerService) tryNextStream(ctx context.Context) error {
+	if p.streamIdx >= len(p.streamList) {
+		return fmt.Errorf("exhausted all streams, last error: %v", p.lastError)
+	}
+	stream := p.streamList[p.streamIdx]
+
+	if len(stream.VideoBackup) > 0 && p.cdAttempts < 3 {
+		p.currentURL = stream.VideoBackup[p.cdAttempts%len(stream.VideoBackup)]
+		p.cdAttempts++
+		time.Sleep(time.Duration(p.cdAttempts) * 500 * time.Millisecond)
+		return p.playCurrentStream(ctx)
+	}
+
+	if len(stream.AudioBackup) > 0 && p.cdAttempts < 3 {
+		p.cdAttempts++
+		s := p.streamList[p.streamIdx]
+		s.AudioURL = stream.AudioBackup[(p.cdAttempts-1)%len(stream.AudioBackup)]
+		p.streamList[p.streamIdx] = s
+		time.Sleep(time.Duration(p.cdAttempts) * 500 * time.Millisecond)
+		return p.playCurrentStream(ctx)
+	}
+
+	p.streamIdx++
+	p.cdAttempts = 0
+	return p.playCurrentStream(ctx)
+}
+
+func (p *PlayerService) PlayURL(ctx context.Context, url string) error {
+	p.currentURL = url
+	switch p.playbackMode {
+	case PlaybackInternal:
+		m, err := p.ensureMPV()
+		if err != nil {
+			return err
+		}
+		return m.Play(url)
+	case PlaybackExternalMPV:
+		return p.playExternal("mpv", yt.SelectedStream{VideoURL: url})
+	}
+	return nil
+}
+
+func (p *PlayerService) Pause(ctx context.Context) error {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			return p.mpv.Pause()
+		}
+	case PlaybackExternalMPV:
+		if p.externalCmd != nil && p.externalCmd.Process != nil {
+			return p.externalCmd.Process.Signal(os.Interrupt)
+		}
+	}
+	return nil
+}
+
+func (p *PlayerService) Resume(ctx context.Context) error {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			return p.mpv.Resume()
+		}
+	}
+	return nil
+}
+
+func (p *PlayerService) TogglePause(ctx context.Context) error {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			return p.mpv.TogglePause()
+		}
+	}
+	return nil
+}
+
+func (p *PlayerService) Seek(ctx context.Context, seconds float64) error {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			return p.mpv.Seek(seconds, "relative")
+		}
+	}
+	return nil
+}
+
+func (p *PlayerService) SetVolume(ctx context.Context, volume float64) error {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			return p.mpv.SetVolume(volume)
+		}
+	}
+	return nil
+}
+
+func (p *PlayerService) SetSpeed(ctx context.Context, rate float64) error {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			return p.mpv.SetSpeed(rate)
+		}
+	}
+	return nil
+}
+
+func (p *PlayerService) SetAudioDelay(ctx context.Context, delay float64) error {
+	return p.setAudioDelayClamped(delay)
+}
+
+// setAudioDelayClamped clamps to ±audioDelayLimit, stores the value, and
+// applies it to the active internal mpv. Returns the applied (clamped) value.
+func (p *PlayerService) setAudioDelayClamped(delay float64) error {
+	if delay > audioDelayLimit {
+		delay = audioDelayLimit
+	}
+	if delay < -audioDelayLimit {
+		delay = -audioDelayLimit
+	}
+	// Round to the 100ms grid to avoid float drift from repeated nudges.
+	// (math.Round handles negative values correctly; int64 truncation would
+	// snap them toward 0, which is why the delay wouldn't go below 0.)
+	delay = math.Round(delay*10) / 10
+	p.audioDelay = delay
+	if p.playbackMode == PlaybackInternal && p.mpv != nil {
+		if err := p.mpv.SetAudioDelay(delay); err != nil {
+			return err
+		}
+	}
+	// Reflect the new value back into the UI so the slider/label stay in sync.
+	if p.page != nil {
+		if _, err := p.page.Eval(fmt.Sprintf("if (window.applyAudioDelay) window.applyAudioDelay(%f);", p.audioDelay)); err != nil {
+			log.Printf("[player] audio-delay UI sync failed: %v", err)
+		}
+	}
+	return nil
+}
+
+// ListSubtitles returns the available subtitle tracks for the loaded video.
+func (p *PlayerService) ListSubtitles(ctx context.Context) ([]yt.Subtitle, error) {
+	p.subMu.Lock()
+	defer p.subMu.Unlock()
+	log.Printf("[player] ListSubtitles -> %d track(s)", len(p.subTracks))
+	return p.subTracks, nil
+}
+
+// subAdd loads a subtitle file into the player, retrying briefly. Right after
+// a new stream starts, mpv's demuxer may not be ready to accept a sub-add yet
+// (the command errors out), so a short retry window makes it reliable — this is
+// why the auto-enabled default subtitle used to silently fail while a later
+// manual selection worked.
+func (p *PlayerService) subAdd(m *mpv.MPV, path string) error {
+	var lastErr error
+	for i := 0; i < 5; i++ {
+		if lastErr = m.Command("sub-add", path, "select"); lastErr == nil {
+			return nil
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	return lastErr
+}
+
+// autoEnableSubtitle turns on the default (first) subtitle track — normally the
+// reliable ASR original — by fetching it and loading it into the player. Runs in
+// the background so it doesn't block the video from starting.
+func (p *PlayerService) autoEnableSubtitle(ctx context.Context, info *yt.VideoInfo) {
+	p.subMu.Lock()
+	if len(p.subTracks) == 0 {
+		p.subMu.Unlock()
+		return
+	}
+	key := p.subTracks[0].Language // ASR source (first), else first desired lang
+	p.subMu.Unlock()
+
+	path := p.subtitleFilePath(ctx, key)
+	if path == "" {
+		log.Printf("[player] default subtitle %s not available (no content)", key)
+		return
+	}
+	m, err := p.ensureMPV()
+	if err != nil {
+		return
+	}
+	if err := p.subAdd(m, path); err != nil {
+		log.Printf("[player] auto-enable subtitle %s failed: %v", key, err)
+		return
+	}
+	p.subMu.Lock()
+	p.subCur = key
+	p.subMu.Unlock()
+	log.Printf("[player] auto-enabled default subtitle %s", key)
+}
+
+// indexSubtitles registers the subtitle tracks the user can pick (the target
+// language sets, limited to those the video actually has) so the chip row can
+// list them instantly. Listing is free — the URLs already came with the video
+// info. No subtitle bytes are downloaded here; a track is fetched on demand
+// when the user picks it, to avoid hammering YouTube (which returns HTTP 429
+// when too many timedtext requests are made at once).
+func (p *PlayerService) indexSubtitles(ctx context.Context, info *yt.VideoInfo) {
+	p.subMu.Lock()
+	p.subText = make(map[string]string)
+	p.subFiles = make(map[string]string)
+	p.subCur = ""
+	p.subTracks = subtitleTracksFor(info)
+	p.subMu.Unlock()
+
+	if len(p.subTracks) == 0 {
+		log.Printf("[player] no subtitle tracks for %s", info.ID)
+		return
+	}
+	log.Printf("[player] indexed %d subtitle tracks for %s (fetched on selection)", len(p.subTracks), info.ID)
+}
+
+// subtitleTracksFor builds the pickable track list. The ASR source language
+// (the reliable auto-generated one) comes first, then the desired manual/auto
+// language sets (deduped). Keys are "m:<lang>"/"a:<lang>".
+func subtitleTracksFor(info *yt.VideoInfo) []yt.Subtitle {
+	seen := map[string]bool{}
+	var tracks []yt.Subtitle
+	add := func(s yt.Subtitle) {
+		if seen[s.Language] {
+			return
+		}
+		seen[s.Language] = true
+		tracks = append(tracks, s)
+	}
+
+	// 1) ASR source (original) first — the reliable auto-generated caption. The
+	//    source is the auto-caption with the FEWEST format variants (the ASR
+	//    original has one; auto-translations have many). Using info.Language
+	//    directly (e.g. "zh-Hant") often isn't the fetchable key (YouTube may
+	//    store it as "zh-TW"), so we detect the real source key instead.
+	if srcKey := fewestAutoCaptionKey(info); srcKey != "" {
+		add(yt.Subtitle{Language: "a:" + srcKey, Name: "原聲 " + subLabel(srcKey), URL: pickSubtitleURL(info.AutomaticCaptions[srcKey]), IsAuto: true})
+	} else if m := info.Subtitles[info.Language]; len(m) > 0 && info.Language != "" {
+		add(yt.Subtitle{Language: "m:" + info.Language, Name: "原聲 " + subLabel(info.Language), URL: pickSubtitleURL(m), IsAuto: false})
+	}
+
+	// 2) desired manual + auto sets (deduped against the source).
+	for _, lang := range manualSubLangs {
+		if list, ok := info.Subtitles[lang]; ok && len(list) > 0 {
+			add(yt.Subtitle{Language: "m:" + lang, Name: "手動 " + subLabel(lang), URL: pickSubtitleURL(list), IsAuto: false})
+		}
+	}
+	for _, lang := range autoSubLangs {
+		if list, ok := info.AutomaticCaptions[lang]; ok && len(list) > 0 {
+			add(yt.Subtitle{Language: "a:" + lang, Name: "自動 " + subLabel(lang), URL: pickSubtitleURL(list), IsAuto: true})
+		}
+	}
+
+	manualKeys, autoKeys := mapKeys(info.Subtitles), mapKeys(info.AutomaticCaptions)
+
+	// 3) Nothing in the configured languages? Fall back to whatever manual /
+	//    auto captions the video actually offers (capped) so the selector row
+	//    is not silently empty for videos whose captions live in other langs.
+	if len(tracks) == 0 {
+		for _, k := range manualKeys {
+			if len(tracks) >= 6 {
+				break
+			}
+			if list, ok := info.Subtitles[k]; ok && len(list) > 0 {
+				add(yt.Subtitle{Language: "m:" + k, Name: "手動 " + subLabel(k), URL: pickSubtitleURL(list), IsAuto: false})
+			}
+		}
+		for _, k := range autoKeys {
+			if len(tracks) >= 6 {
+				break
+			}
+			if list, ok := info.AutomaticCaptions[k]; ok && len(list) > 0 {
+				add(yt.Subtitle{Language: "a:" + k, Name: "自動 " + subLabel(k), URL: pickSubtitleURL(list), IsAuto: true})
+			}
+		}
+	}
+
+	first := ""
+	if len(tracks) > 0 {
+		first = tracks[0].Language
+	}
+	log.Printf("[subtitles] video=%s source=%q manual=%d auto=%d -> %d track(s), first=%s",
+		info.ID, info.Language, len(manualKeys), len(autoKeys), len(tracks), first)
+	return tracks
+}
+
+// subLabel returns a friendly name for a language code, falling back to the code.
+func subLabel(code string) string {
+	if n, ok := subLangNames[code]; ok {
+		return n
+	}
+	return code
+}
+
+// fewestAutoCaptionKey picks the auto-caption key with the fewest format
+// variants — that's the original ASR caption (auto-translations carry many
+// variants, the source usually just one). Empty if the video has no auto
+// captions.
+func fewestAutoCaptionKey(info *yt.VideoInfo) string {
+	best, bestN := "", -1
+	for k, list := range info.AutomaticCaptions {
+		if len(list) == 0 {
+			continue
+		}
+		if bestN < 0 || len(list) < bestN {
+			best, bestN = k, len(list)
+		}
+	}
+	return best
+}
+
+func mapKeys(m map[string][]yt.Subtitle) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+func pickSubtitleURL(list []yt.Subtitle) string {
+	for _, s := range list {
+		if strings.Contains(strings.ToLower(s.Ext), "vtt") {
+			return s.URL
+		}
+	}
+	if len(list) > 0 {
+		return list[0].URL
+	}
+	return ""
+}
+
+func (p *PlayerService) writeSubtitleFile(lang, vtt string) (string, error) {
+	dir := yt.SubtitleDirFor(p.currentVideoID)
+	path := filepath.Join(dir, "direct-"+sanitizeFileName(lang)+".vtt")
+	if err := os.WriteFile(path, []byte(vtt), 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// SetSubtitle selects a subtitle track (keyed "m:<lang>" or "a:<lang>") in the
+// active player, or turns subtitles off when name is empty. Uses the already
+// downloaded file when available, otherwise fetches it on demand. In external
+// idle-IPC mode the chosen .vtt is forwarded to the running mpv.
+func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
+	p.subMu.Lock()
+	cur := p.subCur
+	p.subMu.Unlock()
+
+	if name == "" {
+		p.subMu.Lock()
+		p.subCur = ""
+		p.subMu.Unlock()
+		switch p.playbackMode {
+		case PlaybackInternal:
+			if p.mpv != nil && cur != "" {
+				_ = p.mpv.Command("sub-select", "no")
+			}
+		case PlaybackExternalMPV:
+			if p.externalIdle && p.ipcConn != nil && cur != "" {
+				_ = p.sendIPC("sub-select", "no")
+			}
+		}
+		return nil
+	}
+
+	// Resolve a usable .vtt path for the requested track.
+	path := p.subtitleFilePath(ctx, name)
+	if path == "" {
+		return fmt.Errorf("no subtitle available for %s", name)
+	}
+
+	switch p.playbackMode {
+	case PlaybackInternal:
+		m, err := p.ensureMPV()
+		if err != nil {
+			return err
+		}
+		if err := p.subAdd(m, path); err != nil {
+			log.Printf("[player] sub-add %s failed: %v", name, err)
+			return err
+		}
+		p.subMu.Lock()
+		p.subCur = name
+		p.subMu.Unlock()
+	case PlaybackExternalMPV:
+		if p.externalIdle && p.ipcConn != nil {
+			if err := p.sendIPC("sub-add", path, "select"); err != nil {
+				log.Printf("[player] forward subtitle to mpv failed: %v", err)
+				return err
+			}
+			p.subMu.Lock()
+			p.subCur = name
+			p.subMu.Unlock()
+		}
+	}
+	return nil
+}
+
+// subtitleFilePath returns a local .vtt path for the track, preferring the
+// bundled download, then cached text, then a single on-demand fetch.
+func (p *PlayerService) subtitleFilePath(ctx context.Context, name string) string {
+	p.subMu.Lock()
+	path := p.subFiles[name]
+	vtt, haveText := p.subText[name]
+	track, okTrack := p.subtitleByName(name)
+	p.subMu.Unlock()
+
+	if path != "" {
+		return path
+	}
+	if haveText {
+		if w, werr := p.writeSubtitleFile(name, vtt); werr == nil {
+			p.subMu.Lock()
+			p.subFiles[name] = w
+			p.subMu.Unlock()
+			return w
+		}
+	}
+	if okTrack {
+		rawLang := name
+		if i := strings.IndexByte(name, ':'); i >= 0 {
+			rawLang = name[i+1:]
+		}
+		// Fast path: fetch the timedtext URL directly. For short videos this
+		// returns the VTT text. For long videos YouTube returns an HLS
+		// (#EXTM3U) split-subtitle manifest instead, which is not a usable
+		// subtitle — reject it and fall through to yt-dlp, which assembles the
+		// segments into a proper .vtt (this is why ASR subs silently failed
+		// before: the M3U8 was being saved as a .vtt and sub-add rejected it).
+		if v, ferr := yt.DownloadSubtitle(ctx, track.URL, p.currentVideoID); ferr == nil {
+			v = strings.TrimSpace(v)
+			if v != "" && !strings.HasPrefix(v, "#EXTM3U") {
+				if w, werr := p.writeSubtitleFile(name, v); werr == nil {
+					p.subMu.Lock()
+					p.subFiles[name] = w
+					p.subMu.Unlock()
+					return w
+				}
+			} else if strings.HasPrefix(v, "#EXTM3U") {
+				log.Printf("[player] subtitle %s is a split M3U8 manifest; using yt-dlp", name)
+			}
+		}
+		if d, derr := yt.DownloadSubtitleFile(ctx, p.currentVideoID, rawLang, track.IsAuto, p.cookieFilePath()); derr == nil {
+			p.subMu.Lock()
+			p.subFiles[name] = d
+			p.subMu.Unlock()
+			return d
+		}
+	}
+	return ""
+}
+
+// cookieFilePath lazily writes the configured YouTube cookies to a Netscape
+// file (cached for the process) so subtitle/video yt-dlp calls run logged in
+// and hit far fewer HTTP 429s. Returns "" when no cookies are configured.
+func (p *PlayerService) cookieFilePath() string {
+	p.cookieFileMu.Lock()
+	defer p.cookieFileMu.Unlock()
+	if p.cookieFileReady {
+		return p.cookieFile
+	}
+	p.cookieFileReady = true
+	cfg, _ := config.Load()
+	if len(cfg.CookiesAll) > 0 {
+		if f, err := yt.CreateTempCookieFile(configCookies(cfg)); err == nil && f != "" {
+			p.cookieFile = f
+		}
+	}
+	return p.cookieFile
+}
+
+func sanitizeFileName(s string) string {
+	r := strings.NewReplacer(
+		"/", "_",
+		"\\", "_",
+		":", "_",
+		"*", "_",
+		"?", "_",
+		"\"", "_",
+		"<", "_",
+		">", "_",
+		"|", "_",
+	)
+	return r.Replace(s)
+}
+
+func (p *PlayerService) subtitleByName(name string) (yt.Subtitle, bool) {
+	for _, t := range p.subTracks {
+		if t.Language == name {
+			return t, true
+		}
+	}
+	return yt.Subtitle{}, false
+}
+
+func (p *PlayerService) ToggleFullscreen(ctx context.Context) (bool, error) {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		hwnd := findMPVWindow()
+		if hwnd == 0 {
+			p.embedFollowMu.Lock()
+			full := p.mpvFullscreen
+			p.embedFollowMu.Unlock()
+			return full, nil
+		}
+		p.embedFollowMu.Lock()
+		p.mpvFullscreen = !p.mpvFullscreen
+		full := p.mpvFullscreen
+		p.embedFollowMu.Unlock()
+
+		if full {
+			fullscreenMPVWindow(hwnd, p.mainHWND)
+		} else {
+			p.embedFollowMu.Lock()
+			left, top, w, h := p.currentVideoArea(p.mainHWND, hwnd)
+			p.embedFollowMu.Unlock()
+			repositionMPVWindow(hwnd, left, top, w, h, false)
+		}
+		return full, nil
+	}
+	return false, nil
+}
+
+func (p *PlayerService) GetStatus(ctx context.Context) (map[string]any, error) {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv == nil {
+			return map[string]any{
+				"pause":    true,
+				"position": 0.0,
+				"duration": 0.0,
+				"volume":   100.0,
+				"url":      p.currentURL,
+			}, nil
+		}
+		pause, _ := p.mpv.GetPause()
+		pos, _ := p.mpv.GetTimePos()
+		dur, _ := p.mpv.GetDuration()
+		vol, _ := p.mpv.GetVolume()
+		p.subMu.Lock()
+		curSub := p.subCur
+		p.subMu.Unlock()
+		return map[string]any{
+			"pause":       pause,
+			"position":    pos,
+			"duration":    dur,
+			"volume":      vol,
+			"audio_delay": p.audioDelay,
+			"subtitle":    curSub,
+			"url":         p.currentURL,
+		}, nil
+	}
+	return map[string]any{"url": p.currentURL}, nil
+}
+
+func (p *PlayerService) Stop(ctx context.Context) error {
+	p.playMu.Lock()
+	defer p.playMu.Unlock()
+	p.currentURL = ""
+	p.streamIdx = 0
+	p.streamList = nil
+	p.cdAttempts = 0
+
+	p.embedFollowMu.Lock()
+	p.embedFollow = false
+	p.embedFollowGen++
+	p.mpvFullscreen = false
+	p.uiPlayerOpen = false
+	p.playGen++
+	p.embedFollowMu.Unlock()
+
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			_ = p.mpv.Command("stop")
+		}
+		hideMPVWindow()
+		time.AfterFunc(300*time.Millisecond, hideMPVWindow)
+	case PlaybackExternalMPV:
+		p.shutdownExternal()
+	}
+	return nil
+}
+
+func (p *PlayerService) ReturnToOriginPage(ctx context.Context) error {
+	return nil
+}
+
+func (p *PlayerService) GetOriginPage() string {
+	return p.originPage
+}
+
+func (p *PlayerService) GetPlaybackMode(ctx context.Context) (string, error) {
+	switch p.playbackMode {
+	case PlaybackExternalMPV:
+		return "mpv", nil
+	default:
+		return "internal", nil
+	}
+}
+
+func (p *PlayerService) SetPlaybackModeString(ctx context.Context, mode string) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	cfg.PlaybackMode = mode
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	p.playbackMode = parsePlaybackMode(mode)
+	return nil
+}
+
+func (p *PlayerService) GetVideoInfo(ctx context.Context, videoID string) (*yt.VideoInfo, error) {
+	return yt.GetVideoInfo(ctx, videoID, nil)
+}
+
+func (p *PlayerService) GetPlayURL(ctx context.Context, videoID string, cid int64) (*yt.VideoInfo, error) {
+	cfg, _ := config.Load()
+	return yt.GetVideoInfo(ctx, videoID, configCookies(cfg))
+}
+
+func (p *PlayerService) SelectStream(ctx context.Context, data *yt.VideoInfo) (*yt.SelectedStream, error) {
+	cfg, _ := config.Load()
+	return yt.SelectStream(data, cfg.PreferQuality, cfg.PreferCodec, cfg.AllowAkam)
+}
+
+func (p *PlayerService) AddWatchHistory(ctx context.Context, item storage.WatchHistoryItem) error {
+	return storage.AddWatchHistory(item)
+}
+
+func (p *PlayerService) Close() {
+	if p.mpv != nil {
+		p.mpv.Destroy()
+	}
+	p.shutdownExternal()
+}
+
+func FindPlayerExecutable(name string) (string, error) {
+	if path, err := exec.LookPath(name); err == nil {
+		return path, nil
+	}
+
+	candidates := []string{}
+	if pfiles := os.Getenv("ProgramFiles"); pfiles != "" {
+		candidates = append(candidates, filepath.Join(pfiles, name, name+".exe"))
+	}
+	if pfiles86 := os.Getenv("ProgramFiles(x86)"); pfiles86 != "" {
+		candidates = append(candidates, filepath.Join(pfiles86, name, name+".exe"))
+	}
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		candidates = append(candidates, filepath.Join(local, name, name+".exe"))
+	}
+
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("%s not found", name)
+}
+
+func ValidatePlayerPath(path string) error {
+	if path == "" {
+		return nil
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return fmt.Errorf("player not found: %s", path)
+	}
+	if filepath.Ext(path) != ".exe" {
+		return fmt.Errorf("not an executable: %s", path)
+	}
+	return nil
+}

@@ -1,0 +1,727 @@
+package yt
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// In-memory cache of extracted video info, keyed by video ID. Replaying the
+// same video (or re-entering its channel page) returns in ~0ms instead of
+// paying the full yt-dlp spawn + fetch cost again. The stream URLs yt-dlp
+// returns stay valid for hours, so a few minutes of caching is safe.
+var (
+	infoCacheMu sync.Mutex
+	infoCache   = make(map[string]*cachedVideoInfo)
+)
+
+type cachedVideoInfo struct {
+	at   time.Time
+	info *VideoInfo
+}
+
+const infoCacheTTL = 5 * time.Minute
+
+// ytdlpCacheDir is a persistent yt-dlp cache so its HTTP responses and
+// signature lookups survive across runs, speeding up repeated fetches.
+func ytdlpCacheDir() string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	cacheDir := filepath.Join(dir, "YTGo", "ytdlp")
+	_ = os.MkdirAll(cacheDir, 0755)
+	return cacheDir
+}
+
+type VideoInfo struct {
+	ID            string          `json:"id"`
+	Title         string          `json:"title"`
+	Description   string          `json:"description"`
+	Duration      float64         `json:"duration"`
+	IsLive        bool            `json:"is_live"`
+	Language      string          `json:"language"` // source audio lang (ASR auto-caption)
+	Thumbnail     string          `json:"thumbnail"`
+	ChannelID     string          `json:"channel_id"`
+	ChannelName   string          `json:"channel_name"`
+	ChannelURL    string          `json:"channel_url"`
+	ViewCount     int64           `json:"view_count"`
+	LikeCount     int64           `json:"like_count"`
+	UploadDate    string          `json:"upload_date"`
+	Formats       []Format        `json:"formats"`
+	Subtitles     map[string][]Subtitle `json:"subtitles"`
+	AutomaticCaptions map[string][]Subtitle `json:"automatic_captions"`
+}
+
+type Format struct {
+	FormatID      string  `json:"format_id"`
+	Ext           string  `json:"ext"`
+	Resolution    string  `json:"resolution"`
+	Width         int     `json:"width"`
+	Height        int     `json:"height"`
+	FPS           float64 `json:"fps"`
+	VCodec        string  `json:"vcodec"`
+	ACodec        string  `json:"acodec"`
+	Bandwidth     float64 `json:"tbr"`
+	Filesize      int64   `json:"filesize"`
+	URL           string  `json:"url"`
+	Protocol      string  `json:"protocol"`
+	IsDASH        bool    `json:"-"`
+	HasVideo      bool    `json:"-"`
+	HasAudio      bool    `json:"-"`
+	Language      string  `json:"language"`
+	FormatNote    string  `json:"format_note"`
+}
+
+type Subtitle struct {
+	URL       string `json:"url"`
+	Name      string `json:"name"`
+	Language  string `json:"language"`
+	Ext       string `json:"ext"`
+	IsAuto    bool   `json:"-"`
+}
+
+type SelectedStream struct {
+	VideoID       string
+	Title         string
+	Duration      float64
+	VideoURL      string
+	AudioURL      string
+	VideoBackup   []string
+	AudioBackup   []string
+	Width         int
+	Height        int
+	VideoCodec    string
+	AudioCodec    string
+	VideoBandwidth int
+	AudioBandwidth int
+	IsDASH        bool
+	// AudioFileMerge marks a stream whose separate video+audio must be merged
+	// at load time via the "audio-file" option (used for live streams, where
+	// a runtime audio-add does not attach a second live source).
+	AudioFileMerge bool
+	Subtitles     []Subtitle
+}
+
+// GetVideoInfo fetches a video's info using the default (web) player client.
+func GetVideoInfo(ctx context.Context, videoID string, cookies map[string]string) (*VideoInfo, error) {
+	return getVideoInfo(ctx, videoID, cookies, "")
+}
+
+// GetVideoInfoClient fetches a video's info using a specific YouTube player
+// client. YouTube returns a different — sometimes much larger, and sometimes
+// the only audio-bearing — set of formats depending on the requesting client.
+// Notably, the default web/PC client can return a video-only list for live
+// streams (no sound), while the "android" or "mweb" client returns combined
+// video+audio formats. Call this when the default client's result has no
+// audio.
+func GetVideoInfoClient(ctx context.Context, videoID string, cookies map[string]string, client string) (*VideoInfo, error) {
+	return getVideoInfo(ctx, videoID, cookies, client)
+}
+
+func getVideoInfo(ctx context.Context, videoID string, cookies map[string]string, client string) (*VideoInfo, error) {
+	// Serve from the in-memory cache when fresh (same video, no cookies,
+	// default client only — a different client changes the format list).
+	if len(cookies) == 0 && client == "" {
+		infoCacheMu.Lock()
+		if c, ok := infoCache[videoID]; ok && time.Since(c.at) < infoCacheTTL {
+			infoCacheMu.Unlock()
+			return c.info, nil
+		}
+		infoCacheMu.Unlock()
+	}
+
+	args := []string{
+		"--dump-json",
+		"--no-download",
+		"--no-warnings",
+		"--skip-download",
+		// Do not verify each format is currently reachable — this skips a
+		// network check per stream and is the biggest yt-dlp speedup.
+		"--no-check-formats",
+	}
+	if cacheDir := ytdlpCacheDir(); cacheDir != "" {
+		// Persistent cache dir speeds up repeated fetches (HTTP + signatures).
+		args = append(args, "--cache-dir", cacheDir)
+	}
+	if client != "" {
+		args = append(args, "--extractor-arg", "youtube:player_client="+client)
+	}
+	args = append(args, videoID)
+
+	if len(cookies) > 0 {
+		cookieFile := writeCookiesToTemp(cookies)
+		if cookieFile != "" {
+			args = append([]string{"--cookies", cookieFile}, args...)
+			defer removeTempFile(cookieFile)
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	output, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("yt-dlp 失敗: %s", string(exitErr.Stderr))
+		}
+		return nil, err
+	}
+
+	var info VideoInfo
+	if err := json.Unmarshal(output, &info); err != nil {
+		return nil, fmt.Errorf("解析 yt-dlp 輸出失敗: %w", err)
+	}
+
+	classifyFormats(&info)
+
+	// Cache the result (cookie-free, default-client requests only; cookie
+	// auth or a non-default client changes the available formats).
+	if len(cookies) == 0 && client == "" {
+		infoCacheMu.Lock()
+		infoCache[videoID] = &cachedVideoInfo{at: time.Now(), info: &info}
+		infoCacheMu.Unlock()
+	}
+	return &info, nil
+}
+
+// HasAudio reports whether the format list offers any audio — either a
+// dedicated audio-only stream or a combined video+audio (muxed) stream.
+func HasAudio(info *VideoInfo) bool {
+	for i := range info.Formats {
+		if info.Formats[i].HasAudio {
+			return true
+		}
+	}
+	return false
+}
+
+// StreamURLs is a video (+ optional separate audio) URL pair resolved by
+// yt-dlp's format selector. A combined stream has AudioURL empty; a DASH/HLS
+// split has both set.
+type StreamURLs struct {
+	VideoURL string
+	AudioURL string
+}
+
+// GetStreamURLs asks yt-dlp for the best video-only + best audio-only stream,
+// printing URLs via "-g" instead of downloading. This is more reliable than
+// reading the raw --dump-json format list for audio: for live streams the
+// default web client's dump lists only video, but "ba" still resolves an audio
+// rendition. A single call returns either one combined URL (video+audio
+// together) or a [video, audio] pair, which the player merges.
+//
+// maxHeight caps the video resolution (0 = no cap) so playback honours the
+// user's preferred quality, e.g. "bestvideo[height<=1080]+bestaudio/best".
+func GetStreamURLs(ctx context.Context, videoID string, cookies map[string]string, maxHeight int) (StreamURLs, error) {
+	format := "bv+ba/b"
+	if maxHeight > 0 {
+		format = fmt.Sprintf("bestvideo[height<=%d]+bestaudio/best", maxHeight)
+	}
+	args := []string{"-f", format, "-g", "--no-warnings", "--no-check-formats"}
+	if cacheDir := ytdlpCacheDir(); cacheDir != "" {
+		args = append(args, "--cache-dir", cacheDir)
+	}
+	if len(cookies) > 0 {
+		if cookieFile := writeCookiesToTemp(cookies); cookieFile != "" {
+			args = append([]string{"--cookies", cookieFile}, args...)
+			defer removeTempFile(cookieFile)
+		}
+	}
+	args = append(args, videoID)
+
+	out, err := exec.CommandContext(ctx, "yt-dlp", args...).Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return StreamURLs{}, fmt.Errorf("yt-dlp -g 失敗: %s", strings.TrimSpace(string(ee.Stderr)))
+		}
+		return StreamURLs{}, err
+	}
+
+	lines := make([]string, 0, 2)
+	for _, l := range strings.Split(string(out), "\n") {
+		if u := strings.TrimSpace(l); u != "" {
+			lines = append(lines, u)
+		}
+	}
+	switch {
+	case len(lines) == 0:
+		return StreamURLs{}, fmt.Errorf("yt-dlp -g 未回傳 URL")
+	case len(lines) == 1:
+		// Single file: video and audio are combined in one stream.
+		return StreamURLs{VideoURL: lines[0]}, nil
+	default:
+		// "bv+ba" selection order: best video first, then best audio.
+		return StreamURLs{VideoURL: lines[0], AudioURL: lines[1]}, nil
+	}
+}
+
+func classifyFormats(info *VideoInfo) {
+	for i := range info.Formats {
+		f := &info.Formats[i]
+		f.IsDASH = strings.Contains(f.Protocol, "dash") || strings.Contains(f.Protocol, "m3u8_native")
+		f.HasVideo = f.VCodec != "none" && f.VCodec != ""
+		f.HasAudio = f.ACodec != "none" && f.ACodec != ""
+	}
+}
+
+func SelectStream(info *VideoInfo, preferQuality int, preferCodec string, allowAkam bool) (*SelectedStream, error) {
+	var videoFormats, audioFormats []Format
+
+	for i := range info.Formats {
+		f := &info.Formats[i]
+		if f.HasVideo && !f.HasAudio {
+			videoFormats = append(videoFormats, *f)
+		} else if f.HasAudio && !f.HasVideo {
+			audioFormats = append(audioFormats, *f)
+		}
+	}
+
+	if len(videoFormats) == 0 {
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			if f.HasVideo {
+				videoFormats = append(videoFormats, *f)
+			}
+		}
+	}
+
+	if len(videoFormats) == 0 {
+		return nil, fmt.Errorf("無可用影片串流")
+	}
+
+	sortFormats(videoFormats, preferQuality, preferCodec, allowAkam)
+	sortAudioFormats(audioFormats, allowAkam)
+
+	bestVideo := videoFormats[0]
+	var bestAudio Format
+	if len(audioFormats) > 0 {
+		bestAudio = audioFormats[0]
+	}
+
+	var videoBackup, audioBackup []string
+	for _, v := range videoFormats[1:] {
+		videoBackup = append(videoBackup, v.URL)
+	}
+	for _, a := range audioFormats[1:] {
+		audioBackup = append(audioBackup, a.URL)
+	}
+
+	subtitles := extractSubtitles(info)
+
+	return &SelectedStream{
+		VideoID:         info.ID,
+		Title:           info.Title,
+		Duration:        info.Duration,
+		VideoURL:        bestVideo.URL,
+		AudioURL:        bestAudio.URL,
+		VideoBackup:     videoBackup,
+		AudioBackup:     audioBackup,
+		Width:           bestVideo.Width,
+		Height:          bestVideo.Height,
+		VideoCodec:      bestVideo.VCodec,
+		AudioCodec:      bestAudio.ACodec,
+		VideoBandwidth:  int(bestVideo.Bandwidth),
+		AudioBandwidth:  int(bestAudio.Bandwidth),
+		IsDASH:          bestVideo.IsDASH,
+		Subtitles:       subtitles,
+	}, nil
+}
+
+func sortFormats(formats []Format, preferQuality int, preferCodec string, allowAkam bool) {
+	codecRank := func(codec string) int {
+		c := strings.ToLower(codec)
+		switch {
+		case strings.Contains(c, "av01"), strings.Contains(c, "av1"):
+			return 0
+		case strings.Contains(c, "hev1"), strings.Contains(c, "h265"):
+			return 1
+		case strings.Contains(c, "avc1"), strings.Contains(c, "h264"):
+			return 2
+		default:
+			return 3
+		}
+	}
+
+	isAkam := func(u string) bool {
+		lu := strings.ToLower(u)
+		return strings.Contains(lu, "googlevideo.com/videoplayback") && 
+			(strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
+	}
+
+	sort.SliceStable(formats, func(i, j int) bool {
+		fi, fj := formats[i], formats[j]
+
+		// 過濾 Akamai (googlevideo 的某些參數)
+		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
+		if akami != akamj {
+			if allowAkam {
+				return akami // 允許則優先 Akamai
+			}
+			return !akami // 不允許則優先非 Akamai
+		}
+
+		// 畫質優先：越接近 preferQuality 越好
+		heightDiffI := abs(fi.Height - preferQuality)
+		heightDiffJ := abs(fj.Height - preferQuality)
+		if heightDiffI != heightDiffJ {
+			return heightDiffI < heightDiffJ
+		}
+
+		// 編碼偏好
+		ri, rj := codecRank(fi.VCodec), codecRank(fj.VCodec)
+		if ri != rj {
+			return ri < rj
+		}
+
+		// 頻寬越高越好
+		return fi.Bandwidth > fj.Bandwidth
+	})
+}
+
+func sortAudioFormats(formats []Format, allowAkam bool) {
+	isAkam := func(u string) bool {
+		lu := strings.ToLower(u)
+		return strings.Contains(lu, "googlevideo.com/videoplayback") &&
+			(strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
+	}
+
+	sort.SliceStable(formats, func(i, j int) bool {
+		fi, fj := formats[i], formats[j]
+		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
+		if akami != akamj {
+			if allowAkam {
+				return akami
+			}
+			return !akami
+		}
+		// 優先高頻寬、opus > aac > mp4a
+		codecPref := func(c string) int {
+			cl := strings.ToLower(c)
+			if strings.Contains(cl, "opus") { return 0 }
+			if strings.Contains(cl, "aac") || strings.Contains(cl, "mp4a") { return 1 }
+			return 2
+		}
+		if codecPref(fi.ACodec) != codecPref(fj.ACodec) {
+			return codecPref(fi.ACodec) < codecPref(fj.ACodec)
+		}
+		return fi.Bandwidth > fj.Bandwidth
+	})
+}
+
+func extractSubtitles(info *VideoInfo) []Subtitle {
+	var subs []Subtitle
+	// 手動字幕優先
+	for lang, list := range info.Subtitles {
+		for _, s := range list {
+			subs = append(subs, Subtitle{
+				URL:      s.URL,
+				Name:     s.Name,
+				Language: lang,
+				Ext:      s.Ext,
+				IsAuto:   false,
+			})
+		}
+	}
+	// 自動生成字幕
+	for lang, list := range info.AutomaticCaptions {
+		for _, s := range list {
+			subs = append(subs, Subtitle{
+				URL:      s.URL,
+				Name:     s.Name + " (自動)",
+				Language: lang,
+				Ext:      s.Ext,
+				IsAuto:   true,
+			})
+		}
+	}
+	return subs
+}
+
+// DownloadSubtitle fetches a subtitle track's text directly over HTTP and
+// normalizes it to WebVTT. It is the fast path used to pre-fetch tracks in
+// parallel while the video is still loading, so subtitle selection in the
+// internal player is instant.
+func DownloadSubtitle(ctx context.Context, subURL, videoID string) (string, error) {
+	u := subURL
+	// timedtext endpoints can be forced to return VTT via the fmt= param.
+	if strings.Contains(u, "timedtext") && !strings.Contains(u, "fmt=") {
+		sep := "&"
+		if !strings.Contains(u, "?") {
+			sep = "?"
+		}
+		u = u + sep + "fmt=vtt"
+	}
+	client := NewClient()
+	client.SetHeader("Referer", "https://www.youtube.com/")
+	resp, err := client.R().SetContext(ctx).Get(u)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode() != 200 {
+		return "", fmt.Errorf("subtitle HTTP %d", resp.StatusCode())
+	}
+	return string(resp.Body()), nil
+}
+
+// DownloadSubtitleFile fetches one subtitle language for a video using a single
+// yt-dlp invocation and returns the path of the .vtt it wrote. This is the
+// reliable path when a direct URL GET is rejected/throttled (yt-dlp signs the
+// request and handles retries). Only one language is fetched per call.
+func DownloadSubtitleFile(ctx context.Context, videoID, lang string, auto bool, cookiePath string) (string, error) {
+	if !IsYTDLPAvailable() {
+		return "", fmt.Errorf("yt-dlp 未安裝")
+	}
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		dir := SubtitleDirFor(videoID)
+		args := []string{
+			"--skip-download", "--no-warnings", "--quiet",
+			"--sub-format", "vtt", "--convert-subs", "vtt",
+			"-o", filepath.Join(dir, videoID),
+		}
+		if cookiePath != "" {
+			// Logged-in session: far more tolerant of timedtext rate limits.
+			args = append(args, "--cookies", cookiePath)
+		}
+		if auto {
+			args = append(args, "--write-auto-subs")
+		} else {
+			args = append(args, "--write-subs")
+		}
+		if lang != "" {
+			args = append(args, "--sub-langs", lang)
+		}
+		if cacheDir := ytdlpCacheDir(); cacheDir != "" {
+			args = append(args, "--cache-dir", cacheDir)
+		}
+		args = append(args, videoID)
+
+		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+		_, runErr := cmd.CombinedOutput()
+		// The temp dir only ever holds this fetch's subtitle files.
+		files, _ := filepath.Glob(filepath.Join(dir, "*.vtt"))
+		if len(files) > 0 {
+			return files[0], nil
+		}
+		lastErr = fmt.Errorf("yt-dlp 未產生 %s 的字幕檔 (err: %v)", lang, runErr)
+		log.Printf("[Subtitles] fetch %s attempt %d failed: %v", lang, attempt, runErr)
+		if attempt < 3 {
+			select {
+			case <-time.After(time.Duration(attempt) * 5 * time.Second): // 5s, 10s backoff
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+	}
+	return "", lastErr
+}
+
+// DownloadSubtitleSelection fetches the requested manual subtitle languages
+// and the requested auto (auto-caption) languages for a video, in two yt-dlp
+// invocations, and returns a map of "m:<lang>" / "a:<lang>" -> local .vtt
+// path for whatever actually exists (YouTube has no manual sub for a given
+// language, so missing ones simply don't appear). Bundling into two processes
+// is far gentler on YouTube than many parallel raw GETs.
+func DownloadSubtitleSelection(ctx context.Context, videoID string, manualLangs, autoLangs []string) (map[string]string, error) {
+	if !IsYTDLPAvailable() {
+		return nil, fmt.Errorf("yt-dlp 未安裝")
+	}
+	dir, err := os.MkdirTemp("", "ytgo-subsel-*")
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	fetch := func(subdir, typePrefix, writeFlag string, langs []string) {
+		if len(langs) == 0 {
+			return
+		}
+		sdir := filepath.Join(dir, subdir)
+		_ = os.MkdirAll(sdir, 0o755)
+		args := []string{
+			"--skip-download", "--no-warnings", "--quiet",
+			"--convert-subs", "vtt",
+			"-o", filepath.Join(sdir, videoID),
+			writeFlag,
+			"--sub-langs", strings.Join(langs, ","),
+		}
+		if cacheDir := ytdlpCacheDir(); cacheDir != "" {
+			args = append(args, "--cache-dir", cacheDir)
+		}
+		args = append(args, videoID)
+		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+		if err := cmd.Run(); err != nil {
+			log.Printf("[Subtitles] yt-dlp %s failed for %s: %v", writeFlag, videoID, err)
+		}
+		files, _ := filepath.Glob(filepath.Join(sdir, videoID+"*.vtt"))
+		prefix := videoID + "-"
+		for _, f := range files {
+			lang := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), prefix), ".vtt")
+			if lang != "" {
+				out[typePrefix+":"+lang] = f
+			}
+		}
+		log.Printf("[Subtitles] %s -> %d file(s) for %s", writeFlag, len(files), videoID)
+	}
+	fetch("m", "m", "--write-subs", manualLangs)
+	fetch("a", "a", "--write-auto-subs", autoLangs)
+	return out, nil
+}
+
+// SubtitlesDir returns a stable, dedicated directory for downloaded subtitle
+// .vtt files (organized per video), kept out of the general %TEMP% so the user
+// can find and clear them. Created on demand.
+func SubtitlesDir() string {
+	if base, err := os.UserConfigDir(); err == nil {
+		dir := filepath.Join(base, "YTGo", "subtitles")
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			return dir
+		}
+	}
+	return os.TempDir()
+}
+
+// SubtitleDirFor returns (and creates) the per-video subtitle subdirectory.
+func SubtitleDirFor(videoID string) string {
+	dir := filepath.Join(SubtitlesDir(), sanitizeVideoID(videoID))
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+func sanitizeVideoID(id string) string {
+	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+	return r.Replace(id)
+}
+
+// ClearSubtitles removes all stored subtitle files and returns how many files
+// were deleted and how much space (bytes) they occupied.
+func ClearSubtitles() (int, int64, error) {
+	dir := SubtitlesDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	count, bytes := 0, int64(0)
+	for _, e := range entries {
+		if e.IsDir() {
+			files, _ := filepath.Glob(filepath.Join(dir, e.Name(), "*.vtt"))
+			count += len(files)
+			for _, f := range files {
+				if st, err := os.Stat(f); err == nil {
+					bytes += st.Size()
+				}
+			}
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		} else {
+			count++
+			if st, err := os.Stat(e.Name()); err == nil {
+				bytes += st.Size()
+			}
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+	return count, bytes, nil
+}
+
+// SubtitleStats reports how many stored subtitle files exist and total bytes.
+func SubtitleStats() (int, int64) {
+	dir := SubtitlesDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	count, bytes := 0, int64(0)
+	for _, e := range entries {
+		if e.IsDir() {
+			files, _ := filepath.Glob(filepath.Join(dir, e.Name(), "*.vtt"))
+			count += len(files)
+			for _, f := range files {
+				if st, err := os.Stat(f); err == nil {
+					bytes += st.Size()
+				}
+			}
+		} else if strings.HasSuffix(e.Name(), ".vtt") {
+			count++
+			if st, err := os.Stat(filepath.Join(dir, e.Name())); err == nil {
+				bytes += st.Size()
+			}
+		}
+	}
+	return count, bytes
+}
+
+func GetSubtitle(ctx context.Context, subURL string) (string, error) {
+	cmd := exec.CommandContext(ctx, "yt-dlp", "--skip-download", "--write-sub", "--sub-format", "vtt", "--convert-subs", "vtt", "-o", "-", subURL)
+	output, err := cmd.Output()
+	if err != nil {
+		// 嘗試直接下載字幕 URL
+		return downloadSubtitleDirect(ctx, subURL)
+	}
+	return string(output), nil
+}
+
+func downloadSubtitleDirect(ctx context.Context, url string) (string, error) {
+	cmd := exec.CommandContext(ctx, "curl", "-sL", "--max-time", "10", url)
+	output, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return string(output), nil
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func writeCookiesToTemp(cookies map[string]string) string {
+	// 簡化：實際應寫入 Netscape 格式 cookie 檔案
+	return ""
+}
+
+func removeTempFile(path string) {
+	_ = exec.Command("cmd", "/c", "del", path).Run()
+}
+
+func IsYTDLPAvailable() bool {
+	_, err := exec.LookPath("yt-dlp")
+	return err == nil
+}
+
+func GetYTDLPVersion() string {
+	cmd := exec.Command("yt-dlp", "--version")
+	output, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(output))
+}
+
+func FormatDuration(seconds float64) string {
+	total := int(seconds)
+	h := total / 3600
+	m := (total % 3600) / 60
+	s := total % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%d:%02d", m, s)
+}
+
+func ParseDuration(durationStr string) int {
+	durationStr = strings.TrimPrefix(durationStr, "PT")
+	var hours, minutes, seconds int
+	fmt.Sscanf(durationStr, "%dH%dM%dS", &hours, &minutes, &seconds)
+	return hours*3600 + minutes*60 + seconds
+}

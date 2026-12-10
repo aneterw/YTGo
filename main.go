@@ -1,0 +1,94 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"log"
+	"runtime"
+	"time"
+
+	"ytgo/internal/config"
+	"ytgo/internal/i18n"
+	"ytgo/internal/service"
+	"github.com/egoist/mygo"
+)
+
+//go:embed ui/index.html
+//go:embed ui/app.js
+//go:embed ui/vendor/*.js
+//go:embed ui/icon.png
+//go:embed internal/i18n/*.json
+var frontend embed.FS
+
+const buildID = "2026-12-10e"
+
+func main() {
+	log.Printf("YTGo starting, build=%s, %s %s @ %s", buildID, runtime.GOOS, runtime.Version(), time.Now().Format(time.RFC3339))
+	service.BuildID = buildID
+
+	mygo.SetFrontend(frontend)
+
+	cfg, _ := config.Load()
+	i18n.Init(cfg.Language)
+
+	mygo.Bind(service.SearchService{})
+	mygo.Bind(service.HistoryService{})
+	mygo.Bind(service.SubscriptionService{})
+	mygo.Bind(service.SessionService{})
+	mygo.Bind(service.SettingsService{})
+	mygo.Bind(service.I18nService{})
+	mygo.Bind(service.LifecycleService{})
+	mygo.Bind(service.ThemeService{})
+	mygo.Bind(service.LoginService{})
+
+	go func() {
+		ctx := context.Background()
+		_, _ = (service.LoginService{}).RefreshTokenIfNeeded(ctx)
+		ticker := time.NewTicker(30 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := (service.LoginService{}).RefreshTokenIfNeeded(ctx); err != nil {
+				log.Printf("Warning: token refresh failed: %v", err)
+			}
+		}
+	}()
+
+	playerSvc, err := service.NewPlayerService()
+	if err != nil {
+		log.Printf("Warning: failed to initialize player: %v", err)
+	} else {
+		mygo.Bind(playerSvc)
+		defer playerSvc.Close()
+	}
+
+	mygo.App.WhenReady(func() {
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title:     "YTGo",
+			Width:     1700,
+			Height:    1050,
+			MinWidth:  1000,
+			MinHeight: 700,
+		})
+
+		if icon, err := frontend.ReadFile("ui/icon.png"); err == nil {
+			if err := win.SetIcon(icon); err != nil {
+				log.Printf("Warning: failed to set window icon: %v", err)
+			}
+		}
+
+		win.Page().LoadURL("/ui/index.html")
+
+		// Record the main window so native file/folder dialogs can use it as
+		// their parent (a parent-less picker can be hidden/flash on Windows).
+		service.SetMainWindow(win)
+
+		if playerSvc != nil {
+			playerSvc.SetMainHWND(win.NativeHandle())
+			playerSvc.SetPage(win.Page())
+		}
+	})
+
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

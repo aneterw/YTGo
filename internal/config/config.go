@@ -1,0 +1,198 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+type Config struct {
+	PlayerPath     string `json:"player_path"`
+	PlayerArgs     string `json:"player_args"`
+	UseInternal    bool   `json:"use_internal"`
+	PlaybackMode   string `json:"playback_mode"`
+	MpvPath        string `json:"mpv_path"`
+
+	APIKey         string `json:"api_key"`
+	OAuthToken     OAuthToken `json:"oauth_token"`
+	CookiesAll     map[string]string `json:"cookies_all,omitempty"`
+
+	Theme         string  `json:"theme"`
+	Language      string  `json:"language"`
+	PreferQuality int     `json:"prefer_quality"`
+	PreferCodec   string  `json:"prefer_codec"`
+	AllowAkam     bool    `json:"allow_akam"`
+	AutoPlay      bool    `json:"auto_play"`
+	Volume        float64 `json:"volume"`
+
+	Hwdec       string `json:"hwdec"`
+	VORenderer  string `json:"vo_renderer"`
+}
+
+type OAuthToken struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	Expiry       int64  `json:"expiry"`
+	TokenType    string `json:"token_type"`
+}
+
+var defaultConfig = Config{
+	PlayerPath:    "",
+	PlayerArgs:    "",
+	UseInternal:   true,
+	PlaybackMode:  "internal",
+	Theme:         "dark",
+	Language:      "zh-TW",
+	PreferQuality: 1080,
+	PreferCodec:   "av01",
+	AllowAkam:     false,
+	AutoPlay:      true,
+	Volume:        100,
+	Hwdec:         "d3d11va-copy",
+	VORenderer:    "gpu",
+}
+
+const configFileName = "ytgo_config.json"
+
+var configMu sync.Mutex
+
+func ConfigPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	appDir := filepath.Join(dir, "YTGo")
+	if err := os.MkdirAll(appDir, 0755); err != nil {
+		return "", err
+	}
+	return filepath.Join(appDir, configFileName), nil
+}
+
+func Load() (*Config, error) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	path, err := ConfigPath()
+	if err != nil {
+		return nil, err
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return &defaultConfig, nil
+		}
+		return nil, err
+	}
+
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return &defaultConfig, nil
+	}
+
+	if cfg.Language == "" {
+		cfg.Language = defaultConfig.Language
+	}
+	if cfg.Theme == "" {
+		cfg.Theme = defaultConfig.Theme
+	}
+	if cfg.PreferQuality == 0 {
+		cfg.PreferQuality = defaultConfig.PreferQuality
+	}
+	if cfg.PreferCodec == "" {
+		cfg.PreferCodec = defaultConfig.PreferCodec
+	}
+	if cfg.PlaybackMode == "" {
+		cfg.PlaybackMode = defaultConfig.PlaybackMode
+	}
+	if cfg.Hwdec == "" {
+		cfg.Hwdec = defaultConfig.Hwdec
+	}
+	if cfg.VORenderer == "" {
+		cfg.VORenderer = defaultConfig.VORenderer
+	}
+	if cfg.Volume <= 0 {
+		cfg.Volume = defaultConfig.Volume
+	}
+	if cfg.Volume > 130 {
+		cfg.Volume = 130
+	}
+
+	return &cfg, nil
+}
+
+func (c *Config) Save() error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	path, err := ConfigPath()
+	if err != nil {
+		return err
+	}
+
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	return os.WriteFile(path, data, 0644)
+}
+
+func Default() *Config {
+	return &defaultConfig
+}
+
+func (c *Config) IsTokenExpired() bool {
+	if c.OAuthToken.Expiry == 0 {
+		return true
+	}
+	return time.Now().Unix() >= c.OAuthToken.Expiry-60
+}
+
+func GetAPIKey() string {
+	cfg, _ := Load()
+	return cfg.APIKey
+}
+
+func SetAPIKey(key string) error {
+	cfg, err := Load()
+	if err != nil {
+		return err
+	}
+	cfg.APIKey = key
+	return cfg.Save()
+}
+
+func GetOAuthToken() *OAuthToken {
+	cfg, _ := Load()
+	return &cfg.OAuthToken
+}
+
+func SetOAuthToken(token *OAuthToken) error {
+	cfg, err := Load()
+	if err != nil {
+		return err
+	}
+	cfg.OAuthToken = *token
+	return cfg.Save()
+}
+
+func GetCookies() map[string]string {
+	cfg, _ := Load()
+	cookies := make(map[string]string)
+	for k, v := range cfg.CookiesAll {
+		if v != "" {
+			cookies[k] = v
+		}
+	}
+	return cookies
+}
+
+func SetCookies(cookies map[string]string) error {
+	cfg, err := Load()
+	if err != nil {
+		return err
+	}
+	cfg.CookiesAll = cookies
+	return cfg.Save()
+}

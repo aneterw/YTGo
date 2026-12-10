@@ -1501,20 +1501,30 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Subtitle toggle (single on/off chip; language + dual mode set in Settings)
   const subtitleToggleBtn = document.getElementById('subtitleToggleBtn');
   if (subtitleToggleBtn) {
-    subtitleToggleBtn.addEventListener('click', e => {
+    subtitleToggleBtn.addEventListener('click', async e => {
       if (state.player.subtitleOn) {
         // 關閉字幕：保留 currentSubtitle，只讓後端清掉播放中的字幕
         mygo.call('PlayerService.SetSubtitle', '').catch(() => {});
         state.player.subtitleOn = false;
         updateSubtitleToggleUI(false);
       } else {
-        const key = state.player.currentSubtitle || '';
+        // 開啟字幕：若 currentSubtitle 為空，先向後端確認目前狀態（autoEnable 可能還在跑）
+        let key = state.player.currentSubtitle || '';
+        if (!key) {
+          try {
+            const cur = await mygo.call('PlayerService.GetCurrentSubtitle');
+            key = cur || '';
+          } catch (err) {
+            key = '';
+          }
+        }
         if (!key) {
           showToast('沒有可用的字幕', 'info', 2000);
           return;
         }
         mygo.call('PlayerService.SetSubtitle', key).then(() => {
           state.player.subtitleOn = true;
+          state.player.currentSubtitle = key;
           updateSubtitleToggleUI(true);
         }).catch(() => {
           showToast('字幕載入失敗，請稍後再試', 'error', 3000);

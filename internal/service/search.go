@@ -113,8 +113,14 @@ func (SearchService) GetChannelVideosPaged(ctx context.Context, channelID string
 	if page <= 0 {
 		page = 1
 	}
-	cfg, _ := config.Load()
-	return yt.GetChannelVideos(ctx, channelID, page, 40, cfg.APIKey)
+	const perPage = 30
+	const maxCount = 180 // pages 1-6
+
+	list, err := yt.YTDLPChannelCached(ctx, channelID, maxCount)
+	if err != nil {
+		return nil, err
+	}
+	return sliceSearchPage(list, "", page, perPage, maxCount), nil
 }
 
 func (SearchService) GetChannelInfo(ctx context.Context, channelID string) (*yt.ChannelInfo, error) {

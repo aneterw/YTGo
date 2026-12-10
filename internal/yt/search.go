@@ -310,7 +310,96 @@ func YTDLPSearchCached(ctx context.Context, keyword string, count int) ([]VideoR
 	}
 }
 
-// --- map helpers for loosely-typed yt-dlp output ---
+// --- yt-dlp channel video cache + in-flight coalescing ---
+
+type ytdlpChannelEntry struct {
+	mu       sync.Mutex
+	at       time.Time
+	list     []VideoResult
+	inflight bool
+	wg       sync.WaitGroup
+}
+
+var (
+	ytdlpChannelMu    sync.Mutex
+	ytdlpChannelCache = map[string]*ytdlpChannelEntry{}
+	ytdlpChannelTTL   = 5 * time.Minute
+)
+
+func getChannelEntry(channelID string) *ytdlpChannelEntry {
+	ytdlpChannelMu.Lock()
+	defer ytdlpChannelMu.Unlock()
+	e, ok := ytdlpChannelCache[channelID]
+	if !ok {
+		e = &ytdlpChannelEntry{}
+		ytdlpChannelCache[channelID] = e
+	}
+	return e
+}
+
+// YTDLPChannel fetches up to `count` videos from a channel using yt-dlp.
+func YTDLPChannel(ctx context.Context, channelID string, count int) ([]VideoResult, error) {
+	if !IsYTDLPAvailable() {
+		return nil, fmt.Errorf("yt-dlp 未安裝，無法搜尋頻道影片")
+	}
+	if count <= 0 {
+		count = 30
+	}
+	url := fmt.Sprintf("https://www.youtube.com/channel/%s/videos", channelID)
+	args := []string{
+		"--flat-playlist",
+		"--dump-json",
+		"--no-download",
+		"--no-warnings",
+		"--ignore-errors",
+		fmt.Sprintf("--max-downloads=%d", count),
+		url,
+	}
+	if cacheDir := ytdlpCacheDir(); cacheDir != "" {
+		args = append(args, "--cache-dir", cacheDir)
+	}
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	output, err := cmd.Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok && strings.TrimSpace(string(ee.Stderr)) != "" {
+			return nil, fmt.Errorf("yt-dlp 頻道搜尋失敗: %s", strings.TrimSpace(string(ee.Stderr)))
+		}
+		return nil, fmt.Errorf("yt-dlp 頻道搜尋: %w", err)
+	}
+	list := parseYTDLPSearch(output)
+	return list, nil
+}
+
+// YTDLPChannelCached returns up to `count` channel videos, served from a short
+// in-memory cache with concurrent fetches coalesced to one per channel.
+func YTDLPChannelCached(ctx context.Context, channelID string, count int) ([]VideoResult, error) {
+	for {
+		e := getChannelEntry(channelID)
+		e.mu.Lock()
+		if len(e.list) >= count && time.Since(e.at) < ytdlpChannelTTL {
+			out := e.list
+			e.mu.Unlock()
+			return out, nil
+		}
+		if !e.inflight {
+			e.inflight = true
+			e.wg.Add(1)
+			e.mu.Unlock()
+			list, err := YTDLPChannel(ctx, channelID, count)
+			e.mu.Lock()
+			if err == nil {
+				e.list = list
+				e.at = time.Now()
+			}
+			e.inflight = false
+			e.wg.Done()
+			e.mu.Unlock()
+			return list, err
+		}
+		e.mu.Unlock()
+		e.wg.Wait()
+	}
+}
 
 func asString(v any) string {
 	s, _ := v.(string)

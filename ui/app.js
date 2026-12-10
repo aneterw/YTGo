@@ -1076,9 +1076,8 @@ function playVideo(video) {
     return;
   }
 
-  if (state.view === 'channel') {
-    document.getElementById('upChannelView').style.display = 'none';
-  }
+  // Always hide channel view when playing a video
+  document.getElementById('upChannelView').style.display = 'none';
 
   document.getElementById('playerOverlay').classList.add('show');
   document.body.style.overflow = 'hidden';

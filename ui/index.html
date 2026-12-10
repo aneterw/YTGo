@@ -341,10 +341,19 @@
     .player-btn svg { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 20px; height: 20px; }
     .player-btn span { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); line-height: 1; font-size: 13px; font-weight: 700; }
     .player-btn.active { background: var(--accent); }
+    .subtitle-toggle { display: flex; align-items: center; justify-content: center; gap: 4px; }
     .subtitle-toggle .sub-on { display: block; }
     .subtitle-toggle .sub-off { display: none; }
     .subtitle-toggle.active .sub-on { display: none; }
     .subtitle-toggle.active .sub-off { display: block; }
+    .subtitle-toggle svg {
+      display: block;
+      width: 20px;
+      height: 20px;
+      stroke: currentColor;
+      stroke-width: 2;
+      fill: none;
+    }
     .player-volume { display: flex; align-items: center; gap: 8px; }
     .volume-slider { width: 100px; height: 18px; align-self: center; accent-color: var(--accent); cursor: pointer; }
     .player-delay { display: flex; align-items: center; gap: 6px; }

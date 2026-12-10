@@ -1503,15 +1503,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (subtitleToggleBtn) {
     subtitleToggleBtn.addEventListener('click', e => {
       if (state.player.subtitleOn) {
+        // 關閉字幕：保留 currentSubtitle，只讓後端清掉播放中的字幕
         mygo.call('PlayerService.SetSubtitle', '').catch(() => {});
         state.player.subtitleOn = false;
         updateSubtitleToggleUI(false);
       } else {
         const key = state.player.currentSubtitle || '';
+        if (!key) {
+          showToast('沒有可用的字幕', 'info', 2000);
+          return;
+        }
         mygo.call('PlayerService.SetSubtitle', key).then(() => {
           state.player.subtitleOn = true;
           updateSubtitleToggleUI(true);
-        }).catch(() => {});
+        }).catch(() => {
+          showToast('字幕載入失敗，請稍後再試', 'error', 3000);
+        });
       }
     });
   }

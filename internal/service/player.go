@@ -71,10 +71,13 @@ type PlayerService struct {
 	subText map[string]string // language -> WebVTT text (direct GET)
 	subDir  string
 	subCur  string // currently selected language
+	subFetchCh map[string]chan struct{} // language -> in-flight download (dedup)
 
 	cookieFileMu   sync.Mutex
 	cookieFile     string
 	cookieFileReady bool
+	cookieHeaderVal   string
+	cookieHeaderReady bool
 }
 
 // audioDelayLimit bounds manual audio-delay adjustment (sync correction).
@@ -353,6 +356,7 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 			p.subFiles = make(map[string]string)
 			p.subText = make(map[string]string)
 			p.subCur = ""
+			p.subFetchCh = make(map[string]chan struct{})
 			p.subMu.Unlock()
 		} else if mode == PlaybackInternal {
 			p.indexSubtitles(context.Background(), info)
@@ -600,6 +604,14 @@ func sortFormats(formats []yt.Format, preferQuality int, preferCodec string, all
 				return akami
 			}
 			return !akami
+		}
+		// Prefer a tier at or below the target quality; only go above when
+		// nothing fits. This stops a higher-res AV1 tier (e.g. 1440P) from
+		// beating a lower-res AVC tier (e.g. 720P) when preferQuality=1080.
+		iBelow := fi.Height <= preferQuality
+		jBelow := fj.Height <= preferQuality
+		if iBelow != jBelow {
+			return iBelow
 		}
 		heightDiffI := abs(fi.Height - preferQuality)
 		heightDiffJ := abs(fj.Height - preferQuality)
@@ -1106,11 +1118,14 @@ func (p *PlayerService) setAudioDelayClamped(delay float64) error {
 	return nil
 }
 
-// ListSubtitles returns the available subtitle tracks for the loaded video.
+// ListSubtitles returns the subtitle tracks this video OFFERS (from the video
+// info), so the UI can light up the languages the video actually has. Serving a
+// chosen track is on-demand and browser-like (downloadSubtitleFile), so no
+// pre-burst of yt-dlp is needed.
 func (p *PlayerService) ListSubtitles(ctx context.Context) ([]yt.Subtitle, error) {
 	p.subMu.Lock()
 	defer p.subMu.Unlock()
-	log.Printf("[player] ListSubtitles -> %d track(s)", len(p.subTracks))
+	log.Printf("[player] ListSubtitles -> %d track(s) offered", len(p.subTracks))
 	return p.subTracks, nil
 }
 
@@ -1151,35 +1166,158 @@ func (p *PlayerService) clearSubtitles() {
 	}
 }
 
-// autoEnableSubtitle turns on the default (first) subtitle track — normally the
-// reliable ASR original — by fetching it and loading it into the player. Runs in
-// the background so it doesn't block the video from starting.
+// autoEnableSubtitle turns on the default subtitle — the reliable ASR original
+// — and, when the "dual subtitle" setting is enabled with a distinct target
+// language that has an ASR translation, shows them STACKED by merging the
+// original + the &tlang= translation into one .vtt. Runs in background so it
+// doesn't block video start.
 func (p *PlayerService) autoEnableSubtitle(ctx context.Context, info *yt.VideoInfo) {
-	p.subMu.Lock()
-	if len(p.subTracks) == 0 {
-		p.subMu.Unlock()
+	origPath, asrLang, err := p.getASRSource(ctx, info)
+	if err != nil {
+		log.Printf("[player] %v", err)
 		return
 	}
-	key := p.subTracks[0].Language // ASR source (first), else first desired lang
-	p.subMu.Unlock()
 
-	path := p.subtitleFilePath(ctx, key)
-	if path == "" {
-		log.Printf("[player] default subtitle %s not available (no content)", key)
-		return
+	cfg, _ := config.Load()
+	if cfg.DualSubtitle && cfg.DualTargetLang != "" && cfg.DualTargetLang != asrLang {
+		// Find the ASR track to get its base timedtext URL
+		var asrTrack *yt.Subtitle
+		for _, t := range info.AutomaticCaptions[asrLang] {
+			if strings.Contains(strings.ToLower(t.Ext), "vtt") {
+				asrTrack = &t
+				break
+			}
+		}
+		if asrTrack != nil {
+			if transPath, err := p.getTranslationViaTlang(ctx, asrTrack, cfg.DualTargetLang); err == nil {
+				if merged := p.buildDualSubtitle(origPath, transPath, asrLang, cfg.DualTargetLang); merged != "" {
+					log.Printf("[player] dual subtitle enabled: %s + %s", asrLang, cfg.DualTargetLang)
+					p.subMu.Lock()
+					p.subCur = asrLang
+					p.subMu.Unlock()
+					p.subAddDirect(merged)
+					return
+				}
+			}
+			log.Printf("[player] translation %s unavailable; single ASR", cfg.DualTargetLang)
+		}
 	}
+
+	p.subMu.Lock()
+	p.subCur = asrLang
+	p.subMu.Unlock()
+	p.subAddDirect(origPath)
+}
+
+// getASRSource fetches the reliable ASR original (the "Original" caption).
+// Returns local .vtt path and the ASR language code (e.g. "ja").
+// If cfg.DefaultSubLang is set, searches for that language subtitle first
+// (manual preferred, then auto), falling back to ASR if unavailable.
+func (p *PlayerService) getASRSource(ctx context.Context, info *yt.VideoInfo) (string, string, error) {
+	cfg, _ := config.Load()
+
+	// User specified a default subtitle language: search manual first, then auto.
+	if cfg.DefaultSubLang != "" {
+		if list, ok := info.Subtitles[cfg.DefaultSubLang]; ok && len(list) > 0 {
+			url := pickSubtitleURL(list)
+			if url != "" {
+				p.subMu.Lock()
+				p.subTracks = append(p.subTracks, yt.Subtitle{Language: "m:" + cfg.DefaultSubLang, URL: url, IsAuto: false})
+				p.subMu.Unlock()
+				path := p.subtitleFilePath(ctx, "m:"+cfg.DefaultSubLang)
+				if path != "" {
+					return path, cfg.DefaultSubLang, nil
+				}
+			}
+		}
+		if list, ok := info.AutomaticCaptions[cfg.DefaultSubLang]; ok && len(list) > 0 {
+			url := pickSubtitleURL(list)
+			if url != "" {
+				p.subMu.Lock()
+				p.subTracks = append(p.subTracks, yt.Subtitle{Language: "a:" + cfg.DefaultSubLang, URL: url, IsAuto: true})
+				p.subMu.Unlock()
+				path := p.subtitleFilePath(ctx, "a:"+cfg.DefaultSubLang)
+				if path != "" {
+					return path, cfg.DefaultSubLang, nil
+				}
+			}
+		}
+		log.Printf("[player] default sub lang %s unavailable, falling back to ASR", cfg.DefaultSubLang)
+	}
+
+	asrLang := fewestAutoCaptionKey(info)
+	if asrLang == "" {
+		return "", "", fmt.Errorf("no ASR source")
+	}
+	path := p.subtitleFilePath(ctx, "a:"+asrLang)
+	if path == "" {
+		return "", "", fmt.Errorf("ASR %s unavailable", asrLang)
+	}
+	return path, asrLang, nil
+}
+
+// getTranslationViaTlang fetches the ASR translation by appending &tlang=
+// to the original ASR's timedtext base URL. Falls back to yt-dlp if the
+// track isn't a timedtext URL.
+func (p *PlayerService) getTranslationViaTlang(ctx context.Context, asrTrack *yt.Subtitle, targetLang string) (string, error) {
+	baseURL := asrTrack.URL
+	if strings.Contains(baseURL, "timedtext") {
+		transURL := baseURL + "&tlang=" + targetLang + "&fmt=vtt"
+		v, err := yt.DownloadSubtitle(ctx, transURL, p.currentVideoID, p.cookieHeader())
+		if err != nil {
+			return "", err
+		}
+		v = strings.TrimSpace(v)
+		if v == "" || strings.HasPrefix(v, "#EXTM3U") {
+			return "", fmt.Errorf("translation returned M3U8 or empty")
+		}
+		return p.writeSubtitleFile("t:"+targetLang, v)
+	}
+	return p.subtitleFilePath(context.Background(), "a:"+targetLang), nil
+}
+
+// buildDualSubtitle merges original + translation (same timeline) into
+// a stacked .vtt and returns its path, or "" on failure.
+func (p *PlayerService) buildDualSubtitle(origPath, transPath, asrLang, targetLang string) string {
+	orig, err1 := os.ReadFile(origPath)
+	trans, err2 := os.ReadFile(transPath)
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	merged := mergeVttStacked(orig, trans)
+	if len(merged) == 0 {
+		return ""
+	}
+	dir := yt.SubtitleDirFor(p.currentVideoID)
+	out := filepath.Join(dir, "dual-"+sanitizeFileName(asrLang)+"-"+sanitizeFileName(targetLang)+".vtt")
+	if err := os.WriteFile(out, merged, 0o644); err != nil {
+		log.Printf("[player] write dual subtitle: %v", err)
+		return ""
+	}
+	log.Printf("[player] built dual subtitle %s + %s -> %s", asrLang, targetLang, filepath.Base(out))
+	return out
+}
+
+// subAddDirect adds a subtitle .vtt file directly to mpv (no subtitle-file cache lookup).
+func (p *PlayerService) subAddDirect(path string) {
 	m, err := p.ensureMPV()
 	if err != nil {
+		log.Printf("[player] ensureMPV failed: %v", err)
 		return
 	}
 	if err := p.subAdd(m, path); err != nil {
-		log.Printf("[player] auto-enable subtitle %s failed: %v", key, err)
+		log.Printf("[player] sub-add %s failed: %v", path, err)
 		return
 	}
+	log.Printf("[player] sub-add ok: %s", filepath.Base(path))
+}
+
+// GetCurrentSubtitle returns the currently active subtitle key ("a:zh-TW",
+// "t:en", etc.) or "" when subtitles are off. Used by the UI toggle button.
+func (p *PlayerService) GetCurrentSubtitle(ctx context.Context) (string, error) {
 	p.subMu.Lock()
-	p.subCur = key
-	p.subMu.Unlock()
-	log.Printf("[player] auto-enabled default subtitle %s", key)
+	defer p.subMu.Unlock()
+	return p.subCur, nil
 }
 
 // indexSubtitles registers the subtitle tracks the user can pick (the target
@@ -1192,6 +1330,7 @@ func (p *PlayerService) indexSubtitles(ctx context.Context, info *yt.VideoInfo) 
 	p.subMu.Lock()
 	p.subText = make(map[string]string)
 	p.subFiles = make(map[string]string)
+	p.subFetchCh = make(map[string]chan struct{})
 	p.subCur = ""
 	p.subTracks = subtitleTracksFor(info)
 	p.subMu.Unlock()
@@ -1330,6 +1469,55 @@ func (p *PlayerService) writeSubtitleFile(lang, vtt string) (string, error) {
 	return path, nil
 }
 
+// validSubtitleFile reports whether path holds a usable .vtt: non-empty and not
+// a stray M3U8 manifest that an earlier buggy path may have saved as a .vtt.
+func validSubtitleFile(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return false
+	}
+	return !strings.HasPrefix(string(b), "#EXTM3U")
+}
+
+// cachedSubtitleFile returns a .vtt already on disk for this track (from a
+// prior session) so it can be reused instead of re-fetching (which may hit a
+// 429). First the deterministic fast-GET cache (direct-<name>.vtt), then any
+// yt-dlp output in the video dir whose filename embeds this track's language
+// (yt-dlp's exact subtitle filename varies, so match by language substring and
+// take the newest valid file).
+func (p *PlayerService) cachedSubtitleFile(name string) string {
+	dir := yt.SubtitleDirFor(p.currentVideoID)
+	if f := filepath.Join(dir, "direct-"+sanitizeFileName(name)+".vtt"); validSubtitleFile(f) {
+		return f
+	}
+	raw := name
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		raw = name[i+1:]
+	}
+	needle := strings.ToLower(raw)
+	var best string
+	var bestTime time.Time
+	for _, f := range globFiles(dir, p.currentVideoID+"*.vtt") {
+		if !validSubtitleFile(f) {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(filepath.Base(f)), needle) {
+			continue
+		}
+		if st, err := os.Stat(f); err == nil && st.ModTime().After(bestTime) {
+			bestTime = st.ModTime()
+			best = f
+		}
+	}
+	return best
+}
+
+// globFiles is filepath.Glob (kept as a helper so tests can stub it).
+func globFiles(dir, pattern string) []string {
+	m, _ := filepath.Glob(filepath.Join(dir, pattern))
+	return m
+}
+
 // SetSubtitle selects a subtitle track (keyed "m:<lang>" or "a:<lang>") in the
 // active player, or turns subtitles off when name is empty. Uses the already
 // downloaded file when available, otherwise fetches it on demand. In external
@@ -1354,7 +1542,7 @@ func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
 	// Resolve a usable .vtt path for the requested track.
 	path := p.subtitleFilePath(ctx, name)
 	if path == "" {
-		return fmt.Errorf("no subtitle available for %s", name)
+		return fmt.Errorf("字幕 %s 暫無法載入（可能被 YouTube 限流、或此語言無可用字幕），請稍後再試", name)
 	}
 
 	switch p.playbackMode {
@@ -1389,19 +1577,55 @@ func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
 	return nil
 }
 
-// subtitleFilePath returns a local .vtt path for the track, preferring the
-// bundled download, then cached text, then a single on-demand fetch.
+// subtitleFilePath returns a local .vtt path for the track. It is deduplicated
+// per track: the background prefetch, the auto-enable, and a manual click all
+// share one download (via subFetchCh) so a track is never fetched twice. A
+// track that cannot be fetched returns "" so the caller can treat it as
+// unavailable and dim its button.
 func (p *PlayerService) subtitleFilePath(ctx context.Context, name string) string {
+	// 1) Already fetched -> instant.
 	p.subMu.Lock()
-	path := p.subFiles[name]
+	if path := p.subFiles[name]; path != "" {
+		p.subMu.Unlock()
+		return path
+	}
+	// 2) Someone is already downloading this track -> wait for their result.
+	ch, inFlight := p.subFetchCh[name]
+	if inFlight {
+		p.subMu.Unlock()
+		<-ch
+		p.subMu.Lock()
+		defer p.subMu.Unlock()
+		return p.subFiles[name]
+	}
+	// 3) We are the one who downloads it.
+	ch = make(chan struct{})
+	p.subFetchCh[name] = ch
+	p.subMu.Unlock()
+	path := p.downloadSubtitleFile(ctx, name)
+	close(ch)
+	return path
+}
+
+
+// and caches the path on success. Returns "" when it could not be fetched.
+func (p *PlayerService) downloadSubtitleFile(ctx context.Context, name string) string {
+	// Reuse a .vtt already on disk from a prior session: no re-fetch, so a
+	// subtitle we already have keeps working even when YouTube is 429-ing us
+	// now (this is why a previously-downloaded direct-a_ja.vtt should attach
+	// without a new request).
+	if d := p.cachedSubtitleFile(name); d != "" {
+		p.subMu.Lock()
+		p.subFiles[name] = d
+		p.subMu.Unlock()
+		log.Printf("[player] subtitle %s reused from disk: %s", name, d)
+		return d
+	}
+	p.subMu.Lock()
 	vtt, haveText := p.subText[name]
 	track, okTrack := p.subtitleByName(name)
 	p.subMu.Unlock()
-	log.Printf("[sub] %s: cached=%q haveText=%v okTrack=%v url=%q", name, path, haveText, okTrack, track.URL)
 
-	if path != "" {
-		return path
-	}
 	if haveText {
 		if w, werr := p.writeSubtitleFile(name, vtt); werr == nil {
 			p.subMu.Lock()
@@ -1410,37 +1634,37 @@ func (p *PlayerService) subtitleFilePath(ctx context.Context, name string) strin
 			return w
 		}
 	}
-	if okTrack {
-		rawLang := name
-		if i := strings.IndexByte(name, ':'); i >= 0 {
-			rawLang = name[i+1:]
-		}
-		// Fast path: fetch the timedtext URL directly. For short videos this
-		// returns the VTT text. For long videos YouTube returns an HLS
-		// (#EXTM3U) split-subtitle manifest instead, which is not a usable
-		// subtitle — reject it and fall through to yt-dlp, which assembles the
-		// segments into a proper .vtt (this is why ASR subs silently failed
-		// before: the M3U8 was being saved as a .vtt and sub-add rejected it).
-		if v, ferr := yt.DownloadSubtitle(ctx, track.URL, p.currentVideoID); ferr == nil {
-			v = strings.TrimSpace(v)
-			if v != "" && !strings.HasPrefix(v, "#EXTM3U") {
-				if w, werr := p.writeSubtitleFile(name, v); werr == nil {
-					p.subMu.Lock()
-					p.subFiles[name] = w
-					p.subMu.Unlock()
-					return w
-				}
-			} else if strings.HasPrefix(v, "#EXTM3U") {
-				log.Printf("[player] subtitle %s is a split M3U8 manifest; using yt-dlp", name)
+	if !okTrack {
+		return ""
+	}
+	rawLang := name
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		rawLang = name[i+1:]
+	}
+	// Fast path: fetch the timedtext URL directly. Short videos return the VTT
+	// text; long videos return an HLS (#EXTM3U) split-subtitle manifest, which
+	// is not usable — reject it and fall through to yt-dlp, which assembles the
+	// segments into a proper .vtt.
+	if v, ferr := yt.DownloadSubtitle(ctx, track.URL, p.currentVideoID, p.cookieHeader()); ferr == nil {
+		v = strings.TrimSpace(v)
+		if v != "" && !strings.HasPrefix(v, "#EXTM3U") {
+			if w, werr := p.writeSubtitleFile(name, v); werr == nil {
+				p.subMu.Lock()
+				p.subFiles[name] = w
+				p.subMu.Unlock()
+				return w
 			}
-		}
-		if d, derr := yt.DownloadSubtitleFile(ctx, p.currentVideoID, rawLang, track.IsAuto, p.cookieFilePath()); derr == nil {
-			p.subMu.Lock()
-			p.subFiles[name] = d
-			p.subMu.Unlock()
-			return d
+		} else if strings.HasPrefix(v, "#EXTM3U") {
+			log.Printf("[player] subtitle %s is a split M3U8 manifest; using yt-dlp", name)
 		}
 	}
+	if d, derr := yt.DownloadSubtitleFile(ctx, p.currentVideoID, rawLang, track.IsAuto, p.cookieFilePath()); derr == nil {
+		p.subMu.Lock()
+		p.subFiles[name] = d
+		p.subMu.Unlock()
+		return d
+	}
+	log.Printf("[player] subtitle %s unavailable", name)
 	return ""
 }
 
@@ -1461,6 +1685,29 @@ func (p *PlayerService) cookieFilePath() string {
 		}
 	}
 	return p.cookieFile
+}
+
+// cookieHeader returns the configured YouTube cookies as a single "k=v; ..."
+// header value so the fast subtitle GET can run logged-in (like the browser)
+// and hit YouTube's rate limits far less often. Returns "" when no cookies are
+// configured.
+func (p *PlayerService) cookieHeader() string {
+	p.cookieFileMu.Lock()
+	defer p.cookieFileMu.Unlock()
+	if p.cookieHeaderReady {
+		return p.cookieHeaderVal
+	}
+	p.cookieHeaderReady = true
+	cfg, _ := config.Load()
+	if len(cfg.CookiesAll) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(cfg.CookiesAll))
+	for k, v := range cfg.CookiesAll {
+		parts = append(parts, k+"="+v)
+	}
+	p.cookieHeaderVal = strings.Join(parts, "; ")
+	return p.cookieHeaderVal
 }
 
 func sanitizeFileName(s string) string {

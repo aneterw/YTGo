@@ -32,7 +32,9 @@ const state = {
     duration: 0,
     position: 0,
     paused: true,
-    fullscreen: false
+    fullscreen: false,
+    currentSubtitle: null,
+    subtitleOn: false
   }
 };
 
@@ -877,6 +879,9 @@ function applySettingsToUI(cfg) {
   document.getElementById('autoPlay').checked = cfg.auto_play !== false;
   document.getElementById('volumeSlider').value = cfg.volume || 100;
   document.getElementById('volumeValue').textContent = (cfg.volume || 100) + '%';
+  document.getElementById('dualSubtitle').checked = cfg.dual_subtitle === true;
+  document.getElementById('dualTargetLang').value = cfg.dual_target_lang || 'en';
+  document.getElementById('defaultSubLang').value = cfg.default_sub_lang || '';
   applyTheme(cfg.theme || 'dark');
   i18n.init(cfg.language || 'zh-TW');
 }
@@ -906,7 +911,10 @@ function collectSettingsFromUI() {
     auto_play: document.getElementById('autoPlay').checked,
     volume: parseFloat(document.getElementById('volumeSlider').value),
     hwdec: document.getElementById('hwdecSelect').value,
-    vo_renderer: document.getElementById('voRendererSelect').value
+    vo_renderer: document.getElementById('voRendererSelect').value,
+    dual_subtitle: document.getElementById('dualSubtitle').checked,
+    dual_target_lang: document.getElementById('dualTargetLang').value,
+    default_sub_lang: document.getElementById('defaultSubLang').value
   };
 }
 
@@ -1072,7 +1080,19 @@ function playVideo(video) {
   document.body.style.overflow = 'hidden';
 
   mygo.call('PlayerService.Play', videoId, 0, 0, video.page || 1)
-    .then(() => { recordWatch(video); refreshSubtitleAvailability(); })
+    .then(() => {
+      recordWatch(video);
+      mygo.call('PlayerService.GetCurrentSubtitle')
+        .then(key => {
+          state.player.currentSubtitle = key || null;
+          state.player.subtitleOn = key !== null && key !== '';
+          updateSubtitleToggleUI(state.player.subtitleOn);
+        })
+        .catch(() => {
+          state.player.subtitleOn = false;
+          updateSubtitleToggleUI(false);
+        });
+    })
     .catch(e => {
       showToast('播放失敗: ' + e.message, 'error');
       closePlayer();
@@ -1475,19 +1495,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // Subtitle buttons (fixed row, click to select; dimmed when unavailable)
-  const subtitleChips = document.getElementById('subtitleChips');
-  if (subtitleChips) {
-    subtitleChips.addEventListener('click', e => {
-      const btn = e.target.closest('.sub-chip');
-      if (!btn || btn.classList.contains('dim')) return;
-      const cont = document.getElementById('subtitleChips');
-      cont.querySelectorAll('.sub-chip').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const id = btn.dataset.id;
-      if (id === 'off') { selectSubtitle(''); return; }
-      const key = subBtnKey(id);
-      if (key) selectSubtitle(key);
+  // Subtitle toggle (single on/off chip; language + dual mode set in Settings)
+  const subtitleToggleBtn = document.getElementById('subtitleToggleBtn');
+  if (subtitleToggleBtn) {
+    subtitleToggleBtn.addEventListener('click', e => {
+      if (state.player.subtitleOn) {
+        mygo.call('PlayerService.SetSubtitle', '').catch(() => {});
+        state.player.subtitleOn = false;
+        updateSubtitleToggleUI(false);
+      } else {
+        const key = state.player.currentSubtitle || '';
+        mygo.call('PlayerService.SetSubtitle', key).then(() => {
+          state.player.subtitleOn = true;
+          updateSubtitleToggleUI(true);
+        }).catch(() => {});
+      }
     });
   }
 
@@ -1562,84 +1584,18 @@ function populateQualityMenu() {
 }
 
 // Short labels: h=手動(m), a=自動; lang code -> 一碼
-const SUB_LANG_SHORT = { 'zh-Hant': '繁', 'en': '英', 'ja': '日', 'es': '西' };
 
-// Fixed subtitle selector: a compact, always-present row of buttons in the
-// control bar. Each button is always rendered; it is only "lit" (clickable)
-// when the current video actually offers a matching track, dimmed otherwise.
-const SUB_BUTTONS = [
-  { id: 'off',  text: '關',  title: '關閉字幕' },
-  { id: 'm:zh', text: '中',  title: '手動中文字幕' },
-  { id: 'm:en', text: 'EN',  title: '手動英文字幕' },
-  { id: 'm:ja', text: '日',  title: '手動日文字幕' },
-  { id: 'a:zh', text: 'a中', title: '自動中文字幕' },
-  { id: 'a:en', text: 'aEN', title: '自動英文字幕' },
-  { id: 'a:ja', text: 'a日',  title: '自動日文字幕' },
-  { id: 'a:es', text: 'aES', title: '自動西班牙字幕' },
-];
-// Language families each button matches against (YouTube keys vary, e.g. the
-// ASR source may be zh-TW while the manual one is zh-Hant).
-const SUB_LANGS = {
-  zh: ['zh-Hant', 'zh-TW', 'zh-CN', 'zh-Hans', 'zh'],
-  en: ['en', 'eng', 'en-US', 'en-GB'],
-  ja: ['ja', 'jap'],
-  es: ['es', 'spa', 'es-419'],
-};
-let subtitleKeys = new Set();
 
-function subBtnAvailable(id) {
-  if (id === 'off') return true;
-  const [type, fam] = id.split(':');
-  const langs = SUB_LANGS[fam] || [];
-  for (const k of subtitleKeys) {
-    if (k && k[0] === type && langs.includes(k.split(':')[1] || '')) return true;
+function updateSubtitleToggleUI(on) {
+  const btn = document.getElementById('subtitleToggleBtn');
+  if (!btn) return;
+  if (on) {
+    btn.classList.add('active');
+    btn.title = '關閉字幕';
+  } else {
+    btn.classList.remove('active');
+    btn.title = '開啟字幕';
   }
-  return false;
-}
-
-// Pick the concrete track key a button should select (prefer the canonical
-// variant, then any match in the family).
-function subBtnKey(id) {
-  const [type, fam] = id.split(':');
-  const langs = SUB_LANGS[fam] || [];
-  for (const l of langs) {
-    if (subtitleKeys.has(type + ':' + l)) return type + ':' + l;
-  }
-  for (const k of subtitleKeys) {
-    if (k[0] === type && langs.includes(k.split(':')[1] || '')) return k;
-  }
-  return '';
-}
-
-function renderSubtitleButtons() {
-  const cont = document.getElementById('subtitleChips');
-  if (!cont) return;
-  cont.innerHTML = '';
-  SUB_BUTTONS.forEach(cfg => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'sub-chip' + (cfg.id === 'off' ? ' active' : '');
-    b.textContent = cfg.text;
-    b.title = cfg.title;
-    b.dataset.id = cfg.id;
-    cont.appendChild(b);
-  });
-}
-
-// Rebuild the fixed row and light up only the tracks this video offers.
-async function refreshSubtitleAvailability() {
-  const cont = document.getElementById('subtitleChips');
-  if (!cont) return;
-  renderSubtitleButtons();
-  let subs = [];
-  try {
-    subs = (await mygo.call('PlayerService.ListSubtitles')) || [];
-  } catch (e) { subs = []; }
-  subtitleKeys = new Set();
-  subs.forEach(s => { const k = s.language || s.Language; if (k) subtitleKeys.add(k); });
-  cont.querySelectorAll('.sub-chip').forEach(btn => {
-    btn.classList.toggle('dim', !subBtnAvailable(btn.dataset.id));
-  });
 }
 
 // Select a subtitle by key ("m:zh-Hant", "a:en", or "" = off).

@@ -336,17 +336,15 @@
     .player-left-controls { display: flex; align-items: center; gap: 8px; }
     .player-right-controls { display: flex; align-items: center; gap: 8px; }
     .player-control-group { display: flex; align-items=center; gap: 8px; }
-    .subtitle-chips { display: flex; align-items: center; gap: 6px; overflow-x: auto; flex: 1 1 0; min-width: 120px; justify-content: flex-start; scrollbar-width: thin; }
-    .subtitle-chips::-webkit-scrollbar { height: 5px; }
-    .sub-chip { flex: 0 0 auto; padding: 6px 10px; font-size: 13px; font-weight: 600; border-radius: 14px; background: rgba(255,255,255,0.15); border: 1px solid transparent; color: #fff; cursor: pointer; white-space: nowrap; user-select: none; transition: background 0.15s, opacity 0.15s; }
-    .sub-chip:hover { background: rgba(255,255,255,0.3); }
-    .sub-chip.active { background: var(--accent); color: #000; }
-    .sub-chip.dim { opacity: 0.3; pointer-events: none; }
     .player-btn { position: relative; width: 40px; height: 40px; border-radius: 50%; background: rgba(255,255,255,0.15); border: none; color: #fff; display: flex; align-items=center; justify-content=center; cursor: pointer; transition: all 0.15s; }
     .player-btn:hover { background: rgba(255,255,255,0.3); }
     .player-btn svg { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 20px; height: 20px; }
     .player-btn span { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); line-height: 1; font-size: 13px; font-weight: 700; }
     .player-btn.active { background: var(--accent); }
+    .subtitle-toggle .sub-on { display: block; }
+    .subtitle-toggle .sub-off { display: none; }
+    .subtitle-toggle.active .sub-on { display: none; }
+    .subtitle-toggle.active .sub-off { display: block; }
     .player-volume { display: flex; align-items: center; gap: 8px; }
     .volume-slider { width: 100px; height: 18px; align-self: center; accent-color: var(--accent); cursor: pointer; }
     .player-delay { display: flex; align-items: center; gap: 6px; }
@@ -738,6 +736,55 @@
           </div>
 
           <div class="settings-section">
+            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v10H4z"/><path d="M8 19h8"/></svg> <span data-i18n="settings.subtitle">字幕設定</span></h3>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">雙字幕</span>
+                <span class="setting-label-desc">自動字幕並排顯示：原文（ASR）＋目標語言轉譯</span>
+              </div>
+              <div class="setting-control">
+                <label><input type="checkbox" class="setting-checkbox" id="dualSubtitle"> 啟用</label>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">目標語言</span>
+                <span class="setting-label-desc">雙字幕的第二條（ASR 轉譯到此語言；無轉譯則只显示原文）</span>
+              </div>
+              <div class="setting-control">
+                <select class="setting-select" id="dualTargetLang">
+                  <option value="en">English</option>
+                  <option value="zh-Hant">中文（繁）</option>
+                  <option value="zh-Hans">中文（簡）</option>
+                  <option value="ja">日本語</option>
+                  <option value="ko">한국어</option>
+                  <option value="fr">Français</option>
+                  <option value="de">Deutsch</option>
+                  <option value="es">Español</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">單字幕語言</span>
+                <span class="setting-label-desc">預設 = ASR；指定後優先搜尋該語言字幕（找不到再退回 ASR）</span>
+              </div>
+              <div class="setting-control">
+                <select class="setting-select" id="defaultSubLang">
+                  <option value="">ASR（自動）</option>
+                  <option value="zh-Hant">中文（繁體）</option>
+                  <option value="zh-Hans">中文（簡）</option>
+                  <option value="en">English</option>
+                  <option value="ja">日本語</option>
+                  <option value="ko">한국어</option>
+                  <option value="fr">Français</option>
+                  <option value="de">Deutsch</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-section">
             <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> <span data-i18n="settings.appearance">外觀設定</span></h3>
             <div class="setting-row">
               <div class="setting-label">
@@ -839,29 +886,33 @@
                 </button>
                 <div class="quality-dropdown" id="qualityDropdown"></div>
               </div>
-            </div>
-          </div>
-          <div class="subtitle-chips" id="subtitleChips" title="字幕（點選切換；預設為原聲 ASR，可左右滑動）">
-            <button class="sub-chip active" data-sub="" type="button">關</button>
-          </div>
-          <div class="player-right-controls">
-            <div class="player-volume" id="playerVolume">
-              <button class="player-btn" id="playerMuteBtn" aria-label="靜音">
-                <svg class="volume-high" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
-                <svg class="volume-low" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
-                <svg class="volume-muted" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
-              </button>
-              <input type="range" class="volume-slider" id="playerVolumeSlider" min="0" max="100" step="1" value="100">
-            </div>
-            <div class="player-delay" id="playerDelay" title="音訊延遲（拖動或 ←/→ 方向鍵，前後 10 秒、100ms 一格）">
-              <span class="delay-value" id="audioDelayValue">A 0.0s</span>
-              <input type="range" class="delay-slider" id="audioDelaySlider" min="-10" max="10" step="0.1" value="0" aria-label="音訊延遲">
-            </div>
-            <div class="player-control-group">
-              <button class="player-btn" id="playerSpeedBtn" aria-label="倍速">
-                <span id="speedText">1.0x</span>
-              </button>
-            </div>
+             </div>
+           </div>
+            <div class="player-right-controls">
+             <div class="player-volume" id="playerVolume">
+               <button class="player-btn" id="playerMuteBtn" aria-label="靜音">
+                 <svg class="volume-high" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                 <svg class="volume-low" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                 <svg class="volume-muted" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+               </button>
+               <input type="range" class="volume-slider" id="playerVolumeSlider" min="0" max="100" step="1" value="100">
+             </div>
+             <div class="player-delay" id="playerDelay" title="音訊延遲（拖動或 ←/→ 方向鍵，前後 10 秒、100ms 一格）">
+               <span class="delay-value" id="audioDelayValue">A 0.0s</span>
+               <input type="range" class="delay-slider" id="audioDelaySlider" min="-10" max="10" step="0.1" value="0" aria-label="音訊延遲">
+             </div>
+             <div class="player-control-group">
+               <button class="player-btn subtitle-toggle" id="subtitleToggleBtn" aria-label="字幕開關" title="字幕開關">
+                 <svg class="sub-on" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 12h12M6 16h12M6 8h12"/></svg>
+                 <svg class="sub-off" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 12h12M6 16h12M6 8h12"/><line x1="6" y1="4" x2="22" y2="20"/></svg>
+               </button>
+             </div>
+             <div class="player-control-group">
+               <button class="player-btn" id="playerSpeedBtn" aria-label="倍速">
+                 <span id="speedText">1.0x</span>
+               </button>
+             </div>
+           </div>
           </div>
         </div>
       </footer>

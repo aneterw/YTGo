@@ -447,8 +447,10 @@ func extractSubtitles(info *VideoInfo) []Subtitle {
 // DownloadSubtitle fetches a subtitle track's text directly over HTTP and
 // normalizes it to WebVTT. It is the fast path used to pre-fetch tracks in
 // parallel while the video is still loading, so subtitle selection in the
-// internal player is instant.
-func DownloadSubtitle(ctx context.Context, subURL, videoID string) (string, error) {
+// internal player is instant. cookieHeader carries the logged-in session
+// ("k=v; ...") so the request looks like the browser fetching a subtitle, not
+// an anonymous burst (which is what triggers HTTP 429). Pass "" for anonymous.
+func DownloadSubtitle(ctx context.Context, subURL, videoID, cookieHeader string) (string, error) {
 	u := subURL
 	// timedtext endpoints can be forced to return VTT via the fmt= param.
 	if strings.Contains(u, "timedtext") && !strings.Contains(u, "fmt=") {
@@ -460,6 +462,10 @@ func DownloadSubtitle(ctx context.Context, subURL, videoID string) (string, erro
 	}
 	client := NewClient()
 	client.SetHeader("Referer", "https://www.youtube.com/")
+	client.SetHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	if cookieHeader != "" {
+		client.SetHeader("Cookie", cookieHeader)
+	}
 	resp, err := client.R().SetContext(ctx).Get(u)
 	if err != nil {
 		return "", err
@@ -471,68 +477,68 @@ func DownloadSubtitle(ctx context.Context, subURL, videoID string) (string, erro
 }
 
 // DownloadSubtitleFile fetches one subtitle language for a video using a single
-// yt-dlp invocation and returns the path of the .vtt it wrote. This is the
-// reliable path when a direct URL GET is rejected/throttled (yt-dlp signs the
-// request and handles retries). Only one language is fetched per call.
+// yt-dlp invocation and returns the path of the .vtt it wrote. It is a
+// SINGLE attempt: if the language is unavailable (no such subtitle) it errors
+// right away so the caller can mark the track unavailable and move on — it does
+// not burn ~30s retrying a language that simply does not exist.
 func DownloadSubtitleFile(ctx context.Context, videoID, lang string, auto bool, cookiePath string) (string, error) {
 	if !IsYTDLPAvailable() {
 		return "", fmt.Errorf("yt-dlp 未安裝")
 	}
-	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		dir := SubtitleDirFor(videoID)
-		args := []string{
-			"--skip-download", "--no-warnings", "--quiet",
-			"--sub-format", "vtt", "--convert-subs", "vtt",
-			"-o", filepath.Join(dir, videoID),
-		}
-		if cookiePath != "" {
-			// Logged-in session: far more tolerant of timedtext rate limits.
-			args = append(args, "--cookies", cookiePath)
-		}
-		if auto {
-			args = append(args, "--write-auto-subs")
-		} else {
-			args = append(args, "--write-subs")
-		}
-		if lang != "" {
-			args = append(args, "--sub-langs", lang)
-		}
-		if cacheDir := ytdlpCacheDir(); cacheDir != "" {
-			args = append(args, "--cache-dir", cacheDir)
-		}
-		args = append(args, videoID)
-
-		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
-		_, runErr := cmd.CombinedOutput()
-		// The temp dir only ever holds this fetch's subtitle files.
-		// Only this video's yt-dlp files (videoID-prefixed), never the shared
-		// "direct-*" files that live in the same dir, and prefer the newest
-		// (this fetch's result). Returning files[0] of the whole dir is what
-		// made every language resolve to the first (English) file.
-		files, _ := filepath.Glob(filepath.Join(dir, videoID+"*.vtt"))
-		sort.Slice(files, func(i, j int) bool {
-			si, ei := os.Stat(files[i])
-			sj, ej := os.Stat(files[j])
-			if ei != nil || ej != nil {
-				return filepath.Base(files[i]) < filepath.Base(files[j])
-			}
-			return si.ModTime().After(sj.ModTime())
-		})
-		if len(files) > 0 {
-			return files[0], nil
-		}
-		lastErr = fmt.Errorf("yt-dlp 未產生 %s 的字幕檔 (err: %v)", lang, runErr)
-		log.Printf("[Subtitles] fetch %s attempt %d failed: %v", lang, attempt, runErr)
-		if attempt < 3 {
-			select {
-			case <-time.After(time.Duration(attempt) * 5 * time.Second): // 5s, 10s backoff
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		}
+	dir := SubtitleDirFor(videoID)
+	args := []string{
+		"--skip-download", "--no-warnings", "--quiet",
+		"--sub-format", "vtt", "--convert-subs", "vtt",
+		"-o", filepath.Join(dir, videoID),
 	}
-	return "", lastErr
+	if cookiePath != "" {
+		// Logged-in session: far more tolerant of timedtext rate limits.
+		args = append(args, "--cookies", cookiePath)
+	}
+	if auto {
+		args = append(args, "--write-auto-subs")
+	} else {
+		args = append(args, "--write-subs")
+	}
+	if lang != "" {
+		args = append(args, "--sub-langs", lang)
+	}
+	if cacheDir := ytdlpCacheDir(); cacheDir != "" {
+		args = append(args, "--cache-dir", cacheDir)
+	}
+	args = append(args, videoID)
+
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	out, runErr := cmd.CombinedOutput()
+	// Only trust the "newest" file when yt-dlp actually succeeded; on failure a
+	// stale file from another language would otherwise be returned as if this
+	// fetch had worked.
+	if runErr != nil {
+		log.Printf("[Subtitles] fetch %s failed: %v (%s)", lang, runErr, tailLine(string(out)))
+		return "", fmt.Errorf("yt-dlp 未產生 %s 的字幕檔 (err: %v)", lang, runErr)
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, videoID+"*.vtt"))
+	sort.Slice(files, func(i, j int) bool {
+		si, ei := os.Stat(files[i])
+		sj, ej := os.Stat(files[j])
+		if ei != nil || ej != nil {
+			return filepath.Base(files[i]) < filepath.Base(files[j])
+		}
+		return si.ModTime().After(sj.ModTime())
+	})
+	if len(files) > 0 {
+		return files[0], nil
+	}
+	return "", fmt.Errorf("yt-dlp 未產生 %s 的字幕檔", lang)
+}
+
+// tailLine returns the last non-empty line of s (for compact failure logs).
+func tailLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	return lines[len(lines)-1]
 }
 
 // DownloadSubtitleSelection fetches the requested manual subtitle languages

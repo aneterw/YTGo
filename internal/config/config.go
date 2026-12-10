@@ -21,6 +21,9 @@ type Config struct {
 
 	Theme         string  `json:"theme"`
 	Language      string  `json:"language"`
+	DualSubtitle  bool    `json:"dual_subtitle"`
+	DualTargetLang string `json:"dual_target_lang"`
+	DefaultSubLang string `json:"default_sub_lang"`
 	PreferQuality int     `json:"prefer_quality"`
 	PreferCodec   string  `json:"prefer_codec"`
 	AllowAkam     bool    `json:"allow_akam"`
@@ -45,6 +48,9 @@ var defaultConfig = Config{
 	PlaybackMode:  "internal",
 	Theme:         "dark",
 	Language:      "zh-TW",
+	DualSubtitle:  false,
+	DualTargetLang: "en",
+	DefaultSubLang: "",
 	PreferQuality: 1080,
 	PreferCodec:   "av01",
 	AllowAkam:     false,

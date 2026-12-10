@@ -33,15 +33,13 @@ func main() {
 		os.Exit(1)
 	}
 	v := os.Args[1]
-	var a, sub string
-	if len(os.Args) >= 3 {
-		if strings.HasSuffix(strings.ToLower(os.Args[2]), ".vtt") {
-			sub = os.Args[2] // 2nd arg is the subtitle (no separate audio)
+	var a string
+	var subs []string
+	for i := 2; i < len(os.Args); i++ {
+		if strings.HasSuffix(strings.ToLower(os.Args[i]), ".vtt") {
+			subs = append(subs, os.Args[i])
 		} else {
-			a = os.Args[2]
-			if len(os.Args) >= 4 {
-				sub = os.Args[3]
-			}
+			a = os.Args[i]
 		}
 	}
 
@@ -84,14 +82,23 @@ func main() {
 	} else {
 		fmt.Println("=> internal audio-file (set pre-init): NO audio device")
 	}
-	if sub != "" {
-		if serr := m.Command("sub-add", sub, "select"); serr != nil {
-			fmt.Printf("sub-add FAILED: %v\n", serr)
-		} else {
-			if idx, perr := m.GetPropertyInt("sub"); perr == nil {
-				fmt.Printf("sub-add OK; current sub index=%d\n", idx)
+	// Subtitle switching test: add each .vtt in order, printing which track
+	// is "current" after each (mpv shows only the current sub track).
+	for i, s := range subs {
+		if serr := m.Command("sub-add", s, "select"); serr != nil {
+			fmt.Printf("sub[%d] add %s FAILED: %v\n", i, filepath.Base(s), serr)
+			continue
+		}
+		idx, _ := m.GetPropertyInt("sub")
+		fmt.Printf("sub[%d] add %s OK -> sub index=%d\n", i, filepath.Base(s), idx)
+	}
+	if len(subs) > 1 {
+		for _, cmd := range [][]string{{"sub-select", "no"}, {"set", "sub", "no"}} {
+			if err := m.Command(cmd...); err != nil {
+				fmt.Printf("%s ERR: %v\n", strings.Join(cmd, " "), err)
 			} else {
-				fmt.Println("sub-add OK (sub index read failed)")
+				idx, _ := m.GetPropertyInt("sub")
+				fmt.Printf("%s OK -> sub index=%d\n", strings.Join(cmd, " "), idx)
 			}
 		}
 	}

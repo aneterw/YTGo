@@ -345,7 +345,16 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 		// While the stream loads (often ~10s for yt-dlp), index the subtitle
 		// tracks (free — URLs already in the video info) and pre-fetch just the
 		// top one so subtitle selection in the internal player is quick.
-		if mode == PlaybackInternal {
+		// Live streams have no subtitles, so skip the fetch entirely and clear
+		// any stale tracks from a previous video.
+		if info.IsLive {
+			p.subMu.Lock()
+			p.subTracks = nil
+			p.subFiles = make(map[string]string)
+			p.subText = make(map[string]string)
+			p.subCur = ""
+			p.subMu.Unlock()
+		} else if mode == PlaybackInternal {
 			p.indexSubtitles(context.Background(), info)
 		}
 
@@ -732,6 +741,10 @@ func (p *PlayerService) playCurrentStream(ctx context.Context) error {
 	stream := p.streamList[p.streamIdx]
 	p.currentURL = stream.VideoURL
 
+	// The idle mpv is reused across videos: clear any subtitle track left over
+	// from the previous video so the new one starts subtitle-free.
+	p.clearSubtitles()
+
 	var err error
 	switch p.playbackMode {
 	case PlaybackInternal:
@@ -1107,6 +1120,12 @@ func (p *PlayerService) ListSubtitles(ctx context.Context) ([]yt.Subtitle, error
 // why the auto-enabled default subtitle used to silently fail while a later
 // manual selection worked.
 func (p *PlayerService) subAdd(m *mpv.MPV, path string) error {
+	// Deselect the currently-visible subtitle first. The idle mpv is reused
+	// across videos, so a sub track added for a previous video (or a prior
+	// selection) would otherwise linger; setting "sub" to none hides it before
+	// we add and select the new one. (This build lacks the "sub-select"
+	// command, so use the "sub" property via "set".)
+	_ = m.Command("set", "sub", "no")
 	var lastErr error
 	for i := 0; i < 5; i++ {
 		if lastErr = m.Command("sub-add", path, "select"); lastErr == nil {
@@ -1115,6 +1134,21 @@ func (p *PlayerService) subAdd(m *mpv.MPV, path string) error {
 		time.Sleep(400 * time.Millisecond)
 	}
 	return lastErr
+}
+
+// clearSubtitles hides any subtitle tracks left over from a previous video in
+// the reused idle mpv, so a new video starts subtitle-free until we enable one.
+func (p *PlayerService) clearSubtitles() {
+	switch p.playbackMode {
+	case PlaybackInternal:
+		if p.mpv != nil {
+			_ = p.mpv.Command("set", "sub", "no")
+		}
+	case PlaybackExternalMPV:
+		if p.externalIdle && p.ipcConn != nil {
+			_ = p.sendIPC("set", "sub", "no")
+		}
+	}
 }
 
 // autoEnableSubtitle turns on the default (first) subtitle track — normally the
@@ -1304,21 +1338,16 @@ func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
 	p.subMu.Lock()
 	cur := p.subCur
 	p.subMu.Unlock()
+	log.Printf("[player] SetSubtitle name=%q (cur=%q, mode=%d)", name, cur, p.playbackMode)
 
 	if name == "" {
 		p.subMu.Lock()
 		p.subCur = ""
 		p.subMu.Unlock()
-		switch p.playbackMode {
-		case PlaybackInternal:
-			if p.mpv != nil && cur != "" {
-				_ = p.mpv.Command("sub-select", "no")
-			}
-		case PlaybackExternalMPV:
-			if p.externalIdle && p.ipcConn != nil && cur != "" {
-				_ = p.sendIPC("sub-select", "no")
-			}
-		}
+		// Always clear, regardless of cur — a guard that skipped the command
+		// when cur=="" left a visible subtitle on.
+		p.clearSubtitles()
+		log.Printf("[player] subtitle off (cleared)")
 		return nil
 	}
 
@@ -1337,6 +1366,11 @@ func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
 		if err := p.subAdd(m, path); err != nil {
 			log.Printf("[player] sub-add %s failed: %v", name, err)
 			return err
+		}
+		if sub, e2 := m.GetPropertyInt("sub"); e2 == nil {
+			log.Printf("[player] sub-add %s ok, path=%s, mpv sub index=%d", name, filepath.Base(path), sub)
+		} else {
+			log.Printf("[player] sub-add %s ok, path=%s (mpv sub index read: %v)", name, filepath.Base(path), e2)
 		}
 		p.subMu.Lock()
 		p.subCur = name
@@ -1363,6 +1397,7 @@ func (p *PlayerService) subtitleFilePath(ctx context.Context, name string) strin
 	vtt, haveText := p.subText[name]
 	track, okTrack := p.subtitleByName(name)
 	p.subMu.Unlock()
+	log.Printf("[sub] %s: cached=%q haveText=%v okTrack=%v url=%q", name, path, haveText, okTrack, track.URL)
 
 	if path != "" {
 		return path

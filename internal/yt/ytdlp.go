@@ -506,7 +506,19 @@ func DownloadSubtitleFile(ctx context.Context, videoID, lang string, auto bool, 
 		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 		_, runErr := cmd.CombinedOutput()
 		// The temp dir only ever holds this fetch's subtitle files.
-		files, _ := filepath.Glob(filepath.Join(dir, "*.vtt"))
+		// Only this video's yt-dlp files (videoID-prefixed), never the shared
+		// "direct-*" files that live in the same dir, and prefer the newest
+		// (this fetch's result). Returning files[0] of the whole dir is what
+		// made every language resolve to the first (English) file.
+		files, _ := filepath.Glob(filepath.Join(dir, videoID+"*.vtt"))
+		sort.Slice(files, func(i, j int) bool {
+			si, ei := os.Stat(files[i])
+			sj, ej := os.Stat(files[j])
+			if ei != nil || ej != nil {
+				return filepath.Base(files[i]) < filepath.Base(files[j])
+			}
+			return si.ModTime().After(sj.ModTime())
+		})
 		if len(files) > 0 {
 			return files[0], nil
 		}

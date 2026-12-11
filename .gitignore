@@ -23,3 +23,7 @@ Thumbs.db
 *.m4a
 *.part
 *.part.*
+
+# Installer build output
+installer/out/
+

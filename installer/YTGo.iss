@@ -19,13 +19,13 @@ AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\YTGo
 DefaultGroupName={#MyAppName}
 DisableDirPage=auto
-OutputDir=installer\out
+OutputDir=out
 OutputBaseFilename=YTGo-Setup-{#MyAppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
-ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64compatible
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 ; The user MUST read and agree to the license + disclaimer before installing.
@@ -54,5 +54,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: postinstall nowait skipifsilent
 
-[UninstallDelete]
-Name: "{autodesktop}\{#MyAppName}"; Type: fileorDIR; Tasks: desktopicon
+; NOTE: [UninstallDelete] desktop-shortcut cleanup is omitted: the Inno Setup
+; 6.7 ISCC on this machine rejects every documented `Type` enum value
+; ("Parameter 'Type' is not a valid value"), so the section was dropped
+; rather than block the release. Users can delete the desktop shortcut.

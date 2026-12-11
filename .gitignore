@@ -1,6 +1,7 @@
 # Build outputs / binaries (released as GitHub Release assets instead)
 biligo.exe
 genicon.exe
+ytgo.exe
 *.syso
 *.exe~
 libmpv-2.dll
@@ -13,6 +14,9 @@ dist-biligo-portable.zip
 .DS_Store
 Thumbs.db
 *.log
+
+# Local agent / editor data
+.claude/
 
 # Stray yt-dlp / mpv download artifacts (never commit these)
 *.mp4

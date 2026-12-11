@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/egoist/mygo v0.11.1
 	github.com/go-resty/resty/v2 v2.17.2
+	github.com/gorilla/websocket v1.5.3
 	golang.org/x/oauth2 v0.21.0
 )
 

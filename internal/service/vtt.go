@@ -1,10 +1,17 @@
 package service
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var vttTagRe = regexp.MustCompile(`<[^>]*>`)
+
+func stripVttTags(s string) string {
+	return strings.TrimSpace(vttTagRe.ReplaceAllString(s, ""))
+}
 
 type vttCue struct {
 	time string // the "start --> end" line, kept verbatim

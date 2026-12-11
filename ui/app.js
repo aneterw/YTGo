@@ -621,6 +621,7 @@ function renderVideoGrid(containerId, videos) {
       <div class="video-thumb">
         <img src="${escapeHtml(cover)}" alt="" ${THUMB_ATTRS} onerror="this.style.display='none'">
         <span class="duration-badge">${escapeHtml(v.duration || '')}</span>
+        <button class="ai-sum-badge" data-sum-index="${i}" title="${escapeHtml(i18n.t('summary.badge'))}">${escapeHtml(i18n.t('summary.badge'))}</button>
       </div>
       <div class="video-info">
         <h3 class="video-title">${escapeHtml(title)}</h3>
@@ -644,9 +645,473 @@ function renderVideoGrid(containerId, videos) {
       e.stopPropagation();
       openChannel(ch.dataset.channelId);
     });
+    const badge = card.querySelector('.ai-sum-badge');
+    if (badge) badge.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openSummary(v);
+    });
     card.addEventListener('click', () => playVideo(v));
     card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); card.click(); } });
   });
+}
+
+// AI Summary
+// setupSummaryHero renders the video header (thumb, title, chips) for the
+// 總結 page without switching tabs or calling the service.
+function setupSummaryHero(video) {
+  const meta = document.getElementById('summaryMeta');
+  if (!meta) return;
+  const title = cleanTitle(video.title || '');
+  const chipDate = formatPubDate(video.published_at);
+  meta.innerHTML = `
+    ${video.cover ? `<div class="summary-hero-thumb"><img src="${escapeHtml(video.cover)}" alt="" ${THUMB_ATTRS} onerror="this.parentElement.style.display='none'"></div>` : ''}
+    <div class="summary-hero-body">
+      <p class="summary-hero-kicker">${escapeHtml(i18n.t('summary.title'))}</p>
+      <h1 class="summary-hero-title">${escapeHtml(title || (video.video_id ? '#' + video.video_id : i18n.t('summary.title')))}</h1>
+      <div class="summary-hero-chips">
+        ${video.channel_name ? `<span class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 8 0 0 1 16 0v1"/></svg>${escapeHtml(video.channel_name)}</span>` : ''}
+        ${video.duration ? `<span class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>${escapeHtml(video.duration)}</span>` : ''}
+        ${chipDate ? `<span class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/></svg>${escapeHtml(chipDate)}</span>` : ''}
+      </div>
+    </div>`;
+}
+
+// renderSummaryResult fills the content / timing / footer areas of the 總結
+// page from a Summarize or LastSummary result.
+function renderSummaryResult(r, video) {
+  const content = document.getElementById('summaryContent');
+  const footer = document.getElementById('summaryFooter');
+  const timing = document.getElementById('summaryTiming');
+  const text = (r && r.text) ? r.text : (typeof r === 'string' ? r : '');
+  state.summaryLastText = text;
+  if (content) {
+    content.className = 'summary-content';
+    content.innerHTML = renderMarkdown(text);
+  }
+  if (timing) {
+    const secs = r && r.elapsed_ms != null ? (r.elapsed_ms / 1000).toFixed(1) : '';
+    if (r && r.cached) {
+      timing.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg>${escapeHtml(i18n.t('summary.cached_hit'))}（${escapeHtml(i18n.t('summary.elapsed'))} <b>${secs}</b> ${escapeHtml(i18n.t('summary.seconds'))}）`;
+    } else if (secs !== '') {
+      timing.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>${escapeHtml(i18n.t('summary.elapsed'))} <b>${secs}</b> ${escapeHtml(i18n.t('summary.seconds'))}`;
+    }
+  }
+  if (footer) {
+    const bits = [];
+    if (r && r.model) bits.push(`<span>${escapeHtml(i18n.t('summary.by_model'))} <b>${escapeHtml(r.model)}</b></span>`);
+    if (r && r.generated_at) bits.push(`<span>${escapeHtml(i18n.t('summary.generated_at'))} <b>${escapeHtml(r.generated_at)}</b></span>`);
+    footer.innerHTML = bits.join('');
+  }
+}
+
+function openSummary(video) {
+  if (!video || !video.video_id) return;
+  state.currentSummaryVideo = video;
+  state.summaryCleared = false;
+  state.summaryBackTab = state.currentTab || 'search';
+  switchTab('summary');
+
+  setupSummaryHero(video);
+  const timing = document.getElementById('summaryTiming');
+  const footer = document.getElementById('summaryFooter');
+  const content = document.getElementById('summaryContent');
+  if (timing) timing.innerHTML = '';
+  if (footer) footer.innerHTML = '';
+  if (content) {
+    content.className = 'summary-content';
+    content.innerHTML = '<div class="sk w40"></div><div class="sk w70"></div><div class="sk w70"></div><div class="sk w40"></div><div class="sk w70"></div><div class="sk w40"></div>';
+  }
+  mygo.call('SummaryService.Summarize', {
+    video_id: video.video_id,
+    title: cleanTitle(video.title || ''),
+    channel: video.channel_name || '',
+    duration: video.duration || '',
+    published: formatPubDate(video.published_at || ''),
+    cover: video.cover || '',
+  }).then(r => {
+    state.summaryCleared = false;
+    stopSpeaking();
+    renderSummaryResult(r, video);
+  }).catch(e => {
+    if (content) {
+      content.className = 'summary-content';
+      content.innerHTML = `<div class="summary-error-card">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        <div><strong>${escapeHtml(i18n.t('summary.error_title'))}</strong><br>${escapeHtml(e.message || String(e))}<br><span style="color:var(--fg-muted);font-size:14px">${escapeHtml(i18n.t('summary.need_config'))}</span></div>
+      </div>`;
+    }
+    if (timing) timing.innerHTML = '';
+    if (footer) footer.innerHTML = '';
+    state.summaryLastText = '';
+    showToast('AI 總結失敗: ' + (e.message || String(e)), 'error', 8000);
+  });
+}
+
+// restoreLastSummary loads the most recent cached AI summary (across all
+// videos) so the 總結 page shows it instead of a blank slate — e.g. right
+// after the app starts.
+let lastSummaryRestoring = false;
+async function restoreLastSummary() {
+  if (state.currentSummaryVideo && state.summaryLastText) return;
+  if (lastSummaryRestoring) return;
+  lastSummaryRestoring = true;
+  try {
+    const last = await mygo.call('SummaryService.LastSummary');
+    if (!last || !last.video_id) return;
+    const video = {
+      video_id: last.video_id,
+      title: last.title || '',
+      channel_name: last.channel || '',
+      duration: last.duration || '',
+      published_at: last.published || '',
+      cover: last.cover || '',
+    };
+    state.currentSummaryVideo = video;
+    setupSummaryHero(video);
+    renderSummaryResult(last, video);
+    // Older summaries were written without video info: fetch it once, let
+    // Go persist it into the meta file, and re-render the hero with the
+    // full thumbnail / title / chips.
+    if (!video.title || !video.cover) {
+      try {
+        const enriched = await mygo.call('SummaryService.EnrichSummary', last.video_id);
+        if (enriched && enriched.video_id === last.video_id) {
+          const v2 = {
+            video_id: enriched.video_id,
+            title: enriched.title || video.title,
+            channel_name: enriched.channel || video.channel_name,
+            duration: enriched.duration || video.duration,
+            published_at: enriched.published || video.published_at,
+            cover: enriched.cover || video.cover,
+          };
+          state.currentSummaryVideo = v2;
+          setupSummaryHero(v2);
+        }
+      } catch (e) {
+        console.warn('summary hero enrich failed:', e);
+      }
+    }
+  } catch (e) {
+    console.warn('LastSummary restore failed:', e);
+  } finally {
+    lastSummaryRestoring = false;
+  }
+}
+
+// doRegen clears the cache first so a fresh generation happens even when a
+// cached summary exists, then re-opens the summary page.
+async function doRegen() {
+  const v = state.currentSummaryVideo;
+  if (!v) return;
+  try {
+    await mygo.call('SummaryService.ClearSummary', v.video_id);
+  } catch (e) { /* clearing is best-effort; regeneration still works */ }
+  openSummary(v);
+}
+
+// doClear only wipes the cache — it shows a cleared state and waits for the
+// user to press "再次總結" explicitly.
+async function doClear() {
+  const v = state.currentSummaryVideo;
+  if (!v) return;
+  try {
+    await mygo.call('SummaryService.ClearSummary', v.video_id);
+  } catch (e) {
+    showToast(e.message || String(e), 'error');
+    return;
+  }
+  state.summaryCleared = true;
+  const content = document.getElementById('summaryContent');
+  const footer = document.getElementById('summaryFooter');
+  const timing = document.getElementById('summaryTiming');
+  if (content) {
+    content.className = 'summary-content';
+    content.innerHTML = `<div class="summary-cleared-card">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6M14 11v6"/></svg>
+      <p><strong>${escapeHtml(i18n.t('summary.cleared_title'))}</strong><br>${escapeHtml(i18n.t('summary.cleared_desc'))}</p>
+      <button class="btn btn-primary" id="summaryRegenCta">${escapeHtml(i18n.t('summary.regen'))}</button>
+    </div>`;
+    const cta = document.getElementById('summaryRegenCta');
+    if (cta) cta.addEventListener('click', doRegen);
+  }
+  if (footer) footer.innerHTML = '';
+  if (timing) timing.innerHTML = '';
+  stopSpeaking();
+  state.summaryLastText = '';
+  showToast(i18n.t('summary.cleared'), 'success');
+}
+
+// ===== Read-aloud: Edge TTS neural voices, system-voice fallback =====
+let summaryAudio = null;
+let speechQueued = 0;
+let speechToken = 0; // bumped on stop; in-flight callbacks check their token
+let cachedVoices = [];
+
+// WebView2 (Edge) exposes Microsoft's free "Online (Natural)" neural voices
+// to speechSynthesis on Windows; prefer those when available. Voices load
+// asynchronously, so cache them on voiceschanged too.
+if ('speechSynthesis' in window) {
+  const loadVoices = () => { cachedVoices = window.speechSynthesis.getVoices() || []; };
+  loadVoices();
+  window.speechSynthesis.onvoiceschanged = loadVoices;
+}
+
+function pickVoice(lang) {
+  const voices = cachedVoices.length ? cachedVoices : ((window.speechSynthesis && window.speechSynthesis.getVoices()) || []);
+  if (!voices.length) return null;
+  const base = lang.split('-')[0];
+  const isNatural = v => /natural|online/i.test(v.name || '');
+  return voices.find(v => isNatural(v) && v.lang === lang) ||
+    voices.find(v => isNatural(v) && v.lang && v.lang.startsWith(base)) ||
+    voices.find(v => v.lang === lang) ||
+    voices.find(v => v.lang && v.lang.startsWith(base)) ||
+    voices.find(v => v.default) || null;
+}
+
+function summaryLangCode() {
+  return (state.config && state.config.summary_lang) || 'zh-Hant';
+}
+
+function summaryVoiceLang() {
+  const l = (state.config && state.config.summary_lang) || 'zh-Hant';
+  return { 'zh-Hant': 'zh-TW', 'zh-Hans': 'zh-CN', en: 'en-US', ja: 'ja-JP' }[l] || 'zh-TW';
+}
+
+// ttsVoiceCatalog mirrors the Go voiceCatalog (internal/tts) so the 朗讀聲線
+// dropdown still populates if the Go call is unavailable.
+const ttsVoiceCatalog = {
+  'zh-Hant': [
+    { id: 'zh-CN-YunyangNeural', label: '雲揚（男）' },
+    { id: 'zh-TW-YunJheNeural', label: '雲嘉（男·台）' },
+    { id: 'zh-TW-HsiaoChenNeural', label: '曉萱（女·台，最穩定）' },
+    { id: 'zh-TW-HsiaoYuNeural', label: '曉铃（女·台）' },
+    { id: 'zh-CN-YunxiNeural', label: '雲希（女）' },
+  ],
+  'zh-Hans': [
+    { id: 'zh-CN-YunyangNeural', label: '雲揚（男）' },
+    { id: 'zh-CN-YunxiNeural', label: '雲希（女）' },
+    { id: 'zh-TW-YunJheNeural', label: '雲嘉（男）' },
+    { id: 'zh-TW-HsiaoChenNeural', label: '曉萱（女·台，最穩定）' },
+  ],
+  'en': [
+    { id: 'en-US-GuyNeural', label: 'Guy（男）' },
+    { id: 'en-US-AndrewNeural', label: 'Andrew（男）' },
+    { id: 'en-US-ChrisNeural', label: 'Chris（男）' },
+    { id: 'en-US-EmmaNeural', label: 'Emma（女）' },
+  ],
+  'ja': [
+    { id: 'ja-JP-KeitaNeural', label: '圭太（男）' },
+    { id: 'ja-JP-DaichiNeural', label: '大智（男）' },
+    { id: 'ja-JP-ShokoNeural', label: '陽葵（女）' },
+  ],
+};
+
+// fillTTSVoices refreshes the 朗讀聲線 dropdown with all narrator voices
+// grouped by language (a voice can read any summary; Chinese voices are
+// preferred for Chinese text). Keeps the selection when it still exists.
+async function fillTTSVoices(lang, current) {
+  const sel = document.getElementById('ttsVoice');
+  if (!sel) return;
+  sel.innerHTML = '';
+  const autoOpt = document.createElement('option');
+  autoOpt.value = 'auto';
+  autoOpt.textContent = i18n.t('settings.tts_voice_auto');
+  sel.appendChild(autoOpt);
+  // Group order follows the summary language first, then the rest.
+  const groupNames = { 'zh-Hant': '中文', 'zh-Hans': '中文', en: 'English', ja: '日本語' };
+  const first = lang && groupNames[lang] ? lang : 'zh-Hant';
+  const order = ['zh-Hant', 'zh-Hans', 'en', 'ja'];
+  if (order.indexOf(first) >= 0) order.splice(order.indexOf(first), 1);
+  order.unshift(first);
+  const seen = new Set();
+  for (const g of order) {
+    const opts = ttsVoiceCatalog[g] || [];
+    const group = document.createElement('optgroup');
+    group.label = groupNames[g];
+    for (const o of opts) {
+      if (seen.has(o.id)) continue;
+      seen.add(o.id);
+      const el = document.createElement('option');
+      el.value = o.id;
+      el.textContent = o.label;
+      group.appendChild(el);
+    }
+    if (group.children.length) sel.appendChild(group);
+  }
+  sel.value = (current && [...sel.options].some(op => op.value === current)) ? current : 'auto';
+}
+
+function stripMdForSpeech(md) {
+  return String(md || '')
+    .replace(/```[\s\S]*?```/g, ' ')            // fenced diagram blocks
+    .replace(/^#{1,6}\s*/gm, '')                  // heading markers
+    .replace(/^[\s]*[-*]\s+/gm, '')               // list bullets
+    .replace(/^[\s]*\d+\s*[.)、．](?!\d)\s*/gm, '')            // numbered lists
+    .replace(/\*\*?/g, '')                         // emphasis
+    .replace(/[|├└┌┐┘┤─·]+/g, ' ')               // tree-drawing chars
+    .replace(/\n+/g, '\n')
+    .trim();
+}
+
+function setSpeakLabel(text) {
+  const label = document.querySelector('#summarySpeakBtn span[data-i18n="summary.speak"]');
+  if (label) label.textContent = text;
+}
+
+function resetSpeakBtn() { setSpeakLabel(i18n.t('summary.speak')); }
+
+function stopSpeaking() {
+  if (summaryAudio) { summaryAudio.pause(); summaryAudio = null; }
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  speechQueued = 0;
+  speechToken += 1;
+  state.summarySpeaking = false;
+  resetSpeakBtn();
+}
+
+// sysSpeak reads text aloud with the OS's default voices (Web Speech API),
+// queued in sentence chunks because Chromium stalls on very long utterances.
+// `rate` is a speed multiplier (default 1.15, slightly fast).
+function sysSpeak(text, token, rate) {
+  const speed = parseFloat(rate) > 0 ? parseFloat(rate) : 1.15;
+  if (!('speechSynthesis' in window)) {
+    state.summarySpeaking = false;
+    resetSpeakBtn();
+    return;
+  }
+  const chunks = [];
+  let buf = '';
+  for (const part of text.split(/(?<=[。．！？!?；;\n])/)) {
+    buf += part;
+    if (buf.length > 260) { chunks.push(buf.trim()); buf = ''; }
+  }
+  if (buf.trim()) chunks.push(buf.trim());
+  if (!chunks.length) return;
+
+  const lang = summaryVoiceLang();
+  const voice = pickVoice(lang);
+
+  state.summarySpeaking = true;
+  setSpeakLabel(i18n.t('summary.speaking'));
+  speechQueued = chunks.length;
+  chunks.forEach(chunk => {
+    const u = new SpeechSynthesisUtterance(chunk);
+    u.lang = lang;
+    if (voice) u.voice = voice;
+    u.rate = speed;
+    const finish = () => {
+      if (token !== speechToken) return;
+      speechQueued -= 1;
+      if (speechQueued <= 0) stopSpeaking();
+    };
+    u.onend = finish;
+    u.onerror = finish;
+    window.speechSynthesis.speak(u);
+  });
+}
+
+function playNeural(b64, text, token, speed) {
+  const a = new Audio('data:audio/mpeg;base64,' + b64);
+  summaryAudio = a;
+  state.summarySpeaking = true;
+  setSpeakLabel(i18n.t('summary.speaking'));
+  const done = () => {
+    if (token !== speechToken) return;
+    if (summaryAudio === a) summaryAudio = null;
+    state.summarySpeaking = false;
+    resetSpeakBtn();
+  };
+  a.onended = done;
+  const fallBack = () => {
+    if (token !== speechToken) return;
+    if (summaryAudio === a) summaryAudio = null;
+    sysSpeak(text, token, speed);
+  };
+  a.onerror = fallBack;
+  a.play().catch(fallBack);
+}
+
+function speakSummary() {
+  if (state.summarySpeaking) { stopSpeaking(); return; }
+  const md = state.summaryLastText;
+  const text = md ? stripMdForSpeech(md) : '';
+  if (!text) { showToast(i18n.t('summary.speak_nothing'), 'warning'); return; }
+  state.summaryLastSpeechText = text;
+  const voice = (state.config && state.config.tts_voice) || 'auto';
+  const speed = (state.config && state.config.tts_speed) || '1.15';
+  // 1) Synthesize the configured narrator voice + speed via Edge TTS — the
+  //    user's chosen 角色/速度; male preferred by default.
+  // 2) Fall back to the browser/system voice if the service is unreachable.
+  const token = speechToken;
+  state.summarySpeaking = true;
+  setSpeakLabel(i18n.t('summary.synth'));
+  mygo.call('TTSService.Synthesize', text, summaryLangCode(), voice, speed)
+    .then(b64 => {
+      if (token !== speechToken) return;
+      if (!b64) throw new Error('empty audio');
+      playNeural(b64, text, token, speed);
+    })
+    .catch(e => {
+      if (token !== speechToken) return;
+      console.warn('Edge TTS synthesize failed, falling back to system voice:', e);
+      showToast(i18n.t('summary.neural_unavailable'), 'warning');
+      sysSpeak(text, token, speed);
+    });
+}
+
+// renderMarkdown converts the small markdown subset the LLM summary uses
+// (headings, fenced code, lists, blockquotes, emphasis) to safe HTML.
+function renderMarkdown(md) {
+  const esc = s => escapeHtml(s);
+  const inline = s => esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+    .replace(/「[^「」]{1,120}?」/g, m => `<span class="kq">${m}</span>`);
+  // Models sometimes glue section headings onto the end of a paragraph line
+  // ("...極度脆弱。## 主要訴求"); force a line break before every heading that
+  // is not already at line start so it renders as a heading.
+  const lines = String(md || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/(?<!\n)#{1,3} /g, '\n$&')
+    .split('\n');
+  const out = [];
+  let list = null; // 'ul' | 'ol'
+  let fence = false;
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  for (const raw of lines) {
+    if (/^```/.test(raw.trim())) {
+      if (!fence) { closeList(); out.push('<pre class="summary-diagram"><code'); fence = true; }
+      else { out.push('</code></pre>'); fence = false; }
+      continue;
+    }
+    if (fence) { out.push(esc(raw)); continue; }
+    const t = raw.trim();
+    if (/^###\s/.test(t)) { closeList(); out.push(`<h3>${inline(t.slice(4))}</h3>`); continue; }
+    if (/^##\s/.test(t)) { closeList(); out.push(`<h2>${inline(t.slice(3))}</h2>`); continue; }
+    if (/^#\s/.test(t)) { closeList(); out.push(`<h2>${inline(t.slice(2))}</h2>`); continue; }
+    if (/^>\s?/.test(t)) { closeList(); out.push(`<blockquote>${inline(t.replace(/^>\s?/, ''))}</blockquote>`); continue; }
+    const ul = t.match(/^[-*]\s+(.*)/);
+    if (ul) {
+      if (list !== 'ul') { closeList(); out.push('<ul>'); list = 'ul'; }
+      out.push(`<li>${inline(ul[1])}</li>`);
+      continue;
+    }
+    // Ordered list: accept ASCII "." / ")" and CJK "、" / "．" markers, with
+    // or without a following space. The markers are consumed — <ol> renumbers
+    // sequentially, so LLM output like "1. / 1. / 1." still shows 1, 2, 3.
+    const ol = t.match(/^\d+\s*[.)、．](?!\d)\s*(.*)/);
+    if (ol) {
+      if (list !== 'ol') { closeList(); out.push('<ol>'); list = 'ol'; }
+      out.push(`<li>${inline(ol[1])}</li>`);
+      continue;
+    }
+    closeList();
+    if (t === '') continue;
+    out.push(`<p>${inline(t)}</p>`);
+  }
+  closeList();
+  if (fence) out.push('</code></pre>');
+  return out.join('\n');
 }
 
 function escapeHtml(text) {
@@ -673,6 +1138,9 @@ function historyVideo(h) {
     video_id: h.video_id, title: h.title, cover: h.cover,
     channel_name: h.channel_name, channel_id: h.channel_id || '',
     duration: formatDuration(h.duration), page: h.page || 1,
+    view_count: h.view_count || 0,
+    like_count: h.like_count || 0,
+    published_at: h.published_at || '',
   };
 }
 
@@ -688,34 +1156,55 @@ function renderHistory() {
   empty.style.display = 'none';
   window.__currentVideoList = state.history.map(historyVideo);
   container.innerHTML = state.history.map((h, i) => {
+    const v = historyVideo(h);
     const pct = h.duration > 0 ? Math.min(100, h.progress / h.duration * 100) : 0;
+    let cover = v.cover;
+    if (cover && cover.startsWith('//')) cover = 'https:' + cover;
+    let avatar = v.cover;
+    if (avatar && avatar.startsWith('//')) avatar = 'https:' + avatar;
+    const title = cleanTitle(v.title);
     return `
-    <article class="history-card" data-index="${i}" tabindex="0" role="button">
-      <div class="history-thumb-wrap">
-        <img class="history-thumb" src="${escapeHtml(h.cover)}" alt="" ${THUMB_ATTRS} onerror="this.style.display='none'">
-        <span class="duration-badge">${formatDuration(h.duration)}</span>
+    <article class="video-card" data-index="${i}" tabindex="0" role="button" aria-label="${escapeHtml(title)}">
+      <div class="video-thumb">
+        <img src="${escapeHtml(cover)}" alt="" ${THUMB_ATTRS} onerror="this.style.display='none'">
+        <span class="duration-badge">${escapeHtml(v.duration || '')}</span>
+        <button class="ai-sum-badge" data-sum-index="${i}" title="${escapeHtml(i18n.t('summary.badge'))}">${escapeHtml(i18n.t('summary.badge'))}</button>
         <div class="history-actions">
           <button class="history-action-btn" data-action="remove" data-index="${i}" aria-label="移除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg></button>
         </div>
       </div>
-      <div class="history-info">
-        <div class="history-title">${escapeHtml(h.title)}</div>
-        <div class="history-meta">
-          <span>${escapeHtml(h.channel_name || '')}</span>
-          <span>${formatTime(h.watched_at)}</span>
-          <span>${Math.round(pct)}%</span>
+      <div class="video-info">
+        <h3 class="video-title">${escapeHtml(title)}</h3>
+        <div class="video-meta">
+          ${(v.view_count > 0) ? `<span class="video-meta-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg> ${v.view_count.toLocaleString()}</span>` : ''}
+          ${(v.like_count > 0) ? `<span class="video-meta-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg> ${v.like_count.toLocaleString()}</span>` : ''}
+          ${formatPubDate(v.published_at) ? `<span class="video-meta-item" title="發布日期"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> ${formatPubDate(v.published_at)}</span>` : ''}
+          <span class="video-meta-item" title="觀看進度"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg> ${escapeHtml(formatTime(h.watched_at))} · ${Math.round(pct)}%</span>
         </div>
-        <div class="history-progress"><div class="history-progress-bar" style="width:${pct}%"></div></div>
+        <div class="video-up" data-channel-id="${v.channel_id}">
+          <img class="video-up-avatar" src="${escapeHtml(avatar)}" alt="" ${THUMB_ATTRS} onerror="this.style.visibility='hidden'">
+          <span class="video-up-name">${escapeHtml(v.channel_name)}</span>
+        </div>
+        ${pct > 0 ? `<div class="history-progress"><div class="history-progress-bar" style="width:${pct}%"></div></div>` : ''}
       </div>
     </article>
     `;
   }).join('');
-  container.querySelectorAll('.history-card').forEach(card => {
-    const h = state.history[parseInt(card.dataset.index, 10)];
-    card.addEventListener('click', () => playVideo(historyVideo(h)));
-    card.addEventListener('keydown', e => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); card.click(); }
+  container.querySelectorAll('.video-card').forEach(card => {
+    const h = state.history[parseInt(card.dataset.index)];
+    const v = historyVideo(h);
+    const ch = card.querySelector('.video-up');
+    if (ch && ch.dataset.channelId) ch.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openChannel(ch.dataset.channelId);
     });
+    const badge = card.querySelector('.ai-sum-badge');
+    if (badge) badge.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openSummary(v);
+    });
+    card.addEventListener('click', () => playVideo(v));
+    card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); card.click(); } });
   });
   container.querySelectorAll('[data-action="remove"]').forEach(btn => {
     btn.addEventListener('click', e => {
@@ -885,6 +1374,23 @@ function applySettingsToUI(cfg) {
   document.getElementById('oauthClientId').value = cfg.oauth_client_id || '';
   document.getElementById('oauthClientSecret').value = cfg.oauth_client_secret || '';
   document.getElementById('oauthRedirectUri').value = cfg.oauth_redirect_uri || 'http://localhost:8080/callback';
+  document.getElementById('llmBaseUrl').value = cfg.llm_base_url || '';
+  document.getElementById('llmApiKey').value = cfg.llm_api_key || '';
+  document.getElementById('llmModel').value = cfg.llm_model || '';
+  document.getElementById('llmThinking').value = cfg.llm_thinking || 'auto';
+  document.getElementById('summaryLang').value = cfg.summary_lang || 'zh-Hant';
+  document.getElementById('summaryPrompt').value = cfg.summary_prompt || '';
+  const ttsVoiceSel = document.getElementById('ttsVoice');
+  if (ttsVoiceSel) ttsVoiceSel.value = cfg.tts_voice || 'auto';
+  const ttsSpeedSel = document.getElementById('ttsSpeed');
+  if (ttsSpeedSel) ttsSpeedSel.value = cfg.tts_speed || '1.15';
+  fillTTSVoices(cfg.summary_lang || 'zh-Hant', cfg.tts_voice || 'auto');
+  const llmStatus = document.getElementById('llmStatus');
+  if (llmStatus) {
+    const ready = cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model;
+    llmStatus.textContent = ready ? i18n.t('settings.llm_ready') : i18n.t('settings.llm_missing');
+    llmStatus.style.color = ready ? 'var(--success, #4caf50)' : 'var(--fg-muted)';
+  }
   document.getElementById('preferQuality').value = cfg.prefer_quality || 1080;
   document.getElementById('preferCodec').value = cfg.prefer_codec || 'av01';
   document.getElementById('autoPlay').checked = cfg.auto_play !== false;
@@ -919,6 +1425,14 @@ function collectSettingsFromUI() {
     oauth_client_id: (document.getElementById('oauthClientId').value || '').trim(),
     oauth_client_secret: (document.getElementById('oauthClientSecret').value || '').trim(),
     oauth_redirect_uri: (document.getElementById('oauthRedirectUri').value || '').trim() || 'http://localhost:8080/callback',
+    llm_base_url: (document.getElementById('llmBaseUrl').value || '').trim(),
+    llm_api_key: (document.getElementById('llmApiKey').value || '').trim(),
+    llm_model: (document.getElementById('llmModel').value || '').trim(),
+    llm_thinking: document.getElementById('llmThinking').value || 'auto',
+    summary_lang: document.getElementById('summaryLang').value || 'zh-Hant',
+    summary_prompt: (document.getElementById('summaryPrompt').value || '').trim(),
+    tts_voice: document.getElementById('ttsVoice') ? document.getElementById('ttsVoice').value : 'auto',
+    tts_speed: document.getElementById('ttsSpeed') ? document.getElementById('ttsSpeed').value : '1.15',
     prefer_quality: parseInt(document.getElementById('preferQuality').value),
     prefer_codec: document.getElementById('preferCodec').value,
     auto_play: document.getElementById('autoPlay').checked,
@@ -985,6 +1499,8 @@ function switchTab(tab) {
   if (tab === 'history') loadHistory();
   if (tab === 'subscriptions') loadSubscriptions();
   if (tab === 'settings') { loadSettings(); updateSubtitlesStatus(); }
+  if (tab === 'summary' && !state.currentSummaryVideo) restoreLastSummary();
+  if (tab !== 'summary' && state.summarySpeaking) stopSpeaking();
   saveSession();
 }
 
@@ -1129,6 +1645,10 @@ function recordWatch(video) {
     progress: 0,
     duration: parseDurationSeconds(video.duration) || 0,
     page: video.page || 1,
+    // Enrichment so history cards match the search-result card spec.
+    view_count: video.view_count || video.view || 0,
+    like_count: video.like_count || 0,
+    published_at: video.published_at || '',
   };
   if (!item.video_id) return;
   mygo.call('HistoryService.AddWatchHistory', item).then(() => {
@@ -1280,6 +1800,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   restoreSession();
 
+  // Restore the last AI summary so the 總結 tab is never a blank slate.
+  restoreLastSummary();
+
   mygo.call('SearchService.BuildID').then(id => {
     console.log('YTGo build:', id);
     showToast(`YTGo ${id} 已啟動`, 'info');
@@ -1320,6 +1843,31 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindEvent('validatePathsBtn', 'click', validatePaths);
   bindEvent('playbackMode', 'change', e => {
     toggleExternalPlayerRows(e.target.value === 'internal');
+  });
+  bindEvent('summaryLang', 'change', e => {
+    fillTTSVoices(e.target.value, document.getElementById('ttsVoice') ? document.getElementById('ttsVoice').value : 'auto');
+  });
+  bindEvent('summaryBackBtn', 'click', () => switchTab(state.summaryBackTab || 'search'));
+  bindEvent('summaryClearBtn', 'click', doClear);
+  bindEvent('summaryRegenBtn', 'click', doRegen);
+  bindEvent('summarySpeakBtn', 'click', speakSummary);
+  bindEvent('llmListModelsBtn', 'click', async () => {
+    const base = (document.getElementById('llmBaseUrl').value || '').trim();
+    const key = (document.getElementById('llmApiKey').value || '').trim();
+    if (!base) { showToast('請先填寫 API Base URL', 'error'); return; }
+    const btn = document.getElementById('llmListModelsBtn');
+    btn.disabled = true;
+    try {
+      const models = await mygo.call('SummaryService.ListModels', base, key);
+      const dl = document.getElementById('llmModels');
+      if (dl) dl.innerHTML = (Array.isArray(models) ? models : []).map(m =>
+        `<option value="${escapeHtml(m)}"></option>`).join('');
+      showToast(`已列出 ${Array.isArray(models) ? models.length : 0} 個模型`, 'success');
+    } catch (e) {
+      showToast('探測失敗: ' + (e.message || String(e)), 'error', 8000);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   const browseMpvBtn = document.getElementById('browseMpvBtn');

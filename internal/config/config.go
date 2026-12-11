@@ -20,6 +20,14 @@ type Config struct {
 	OAuthClientID     string `json:"oauth_client_id"`
 	OAuthClientSecret string `json:"oauth_client_secret"`
 	OAuthRedirectURI  string `json:"oauth_redirect_uri"`
+	LLMBaseURL string `json:"llm_base_url"`
+	LLMAPITKey string `json:"llm_api_key"`
+	LLMModel   string `json:"llm_model"`
+	LLMThinking string `json:"llm_thinking"`
+	SummaryLang   string `json:"summary_lang"`
+	SummaryPrompt string `json:"summary_prompt"`
+	TTSVoice      string `json:"tts_voice"`
+	TTSSpeed      string `json:"tts_speed"`
 	CookiesAll     map[string]string `json:"cookies_all,omitempty"`
 
 	Theme         string  `json:"theme"`
@@ -60,6 +68,8 @@ var defaultConfig = Config{
 	Volume:        100,
 	Hwdec:         "d3d11va-copy",
 	VORenderer:    "gpu",
+	TTSVoice:      "auto",
+	TTSSpeed:      "1.15",
 }
 
 const configFileName = "ytgo_config.json"
@@ -103,6 +113,18 @@ func Load() (*Config, error) {
 
 	if cfg.OAuthRedirectURI == "" {
 		cfg.OAuthRedirectURI = defaultConfig.OAuthRedirectURI
+	}
+	if cfg.SummaryLang == "" {
+		cfg.SummaryLang = "zh-Hant"
+	}
+	if cfg.LLMThinking == "" {
+		cfg.LLMThinking = "auto"
+	}
+	if cfg.TTSSpeed == "" {
+		cfg.TTSSpeed = "1.15"
+	}
+	if cfg.TTSVoice == "" {
+		cfg.TTSVoice = "auto"
 	}
 	if cfg.Language == "" {
 		cfg.Language = defaultConfig.Language

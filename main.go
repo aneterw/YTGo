@@ -40,6 +40,8 @@ func main() {
 	mygo.Bind(service.LifecycleService{})
 	mygo.Bind(service.ThemeService{})
 	mygo.Bind(service.LoginService{})
+	mygo.Bind(service.SummaryService{})
+	mygo.Bind(service.TTSService{})
 
 	go func() {
 		ctx := context.Background()

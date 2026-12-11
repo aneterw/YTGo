@@ -1,0 +1,78 @@
+================================================================
+YTGo — License & Disclaimer / 授權與免責聲明
+================================================================
+
+By installing or using YTGo, you agree to the terms below.
+透過安裝或使用 YTGo，即表示您同意以下條款。
+
+----------------------------------------------------------------
+1. Software License / 軟體授權
+----------------------------------------------------------------
+YTGo is licensed under the MIT License. See the full text in the
+repository's LICENSE file.
+YTGo 採用 MIT 授權條款，完整條文見專案 LICENSE 檔案。
+
+The installation includes third-party components with their own
+licenses:
+- libmpv / mpv player core (LGPL) — bundled as libmpv-2.dll
+- Microsoft WebView2 runtime (uses your system's installation)
+The installation includes the following third-party components,
+each under its own license:
+- libmpv / mpv 播放核心（LGPL）— 以 libmpv-2.dll 形式隨附
+- Microsoft WebView2（使用您系統上的安裝）
+
+----------------------------------------------------------------
+2. Disclaimer of Warranty / 免責聲明
+----------------------------------------------------------------
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+本軟體「依原樣」提供，不提供任何明示或暗示之保證，包括但不限於
+適售性、特定用途適宜性與不侵權之保證。在任何情況下，作者或版權
+持有人概不負責因使用本軟體所生之任何直接或間接損失。
+
+----------------------------------------------------------------
+3. Third-Party Services / 第三方服務
+----------------------------------------------------------------
+- YouTube: YTGo is not affiliated with, endorsed by, or sponsored
+  by Google/YouTube. YouTube and the YouTube logo are trademarks of
+  Google LLC. Use in accordance with YouTube's Terms of Service.
+  YTGo 與 Google/YouTube 無任何隸屬或背書關係；YouTube 為 Google
+  LLC 商標，請依 YouTube 服務條款使用。
+- AI 影片總結：uses your own OpenAI-compatible LLM API key. All
+  API costs, data processing, and prompt content are your
+  responsibility. 使用您自備的 LLM API 金鑰，相關費用與資料
+  處理由使用者自行負責。
+- 影片朗讀（Edge TTS）：uses Microsoft's free online Edge TTS
+  endpoint via a reverse-engineered protocol. It is an unofficial
+  integration; availability and terms are outside the author's
+  control. 使用非官方協定連接 Microsoft 免費線上語音服務，可用
+  性與條款不受作者控制。
+- 雙字幕轉譯：calls public translation services (Google Translate,
+  Caiyun, Youdao). 呼叫公開轉譯服務，受各家服務條款限制。
+
+----------------------------------------------------------------
+4. Limitation of Responsibility / 責任限制
+----------------------------------------------------------------
+The author is not responsible for:
+- data loss, account restrictions, or content violations arising
+  from how you use this tool;
+- network, API, or service outages of any third-party service;
+- misuse of AI-generated summaries (verify important information
+  against the original video).
+作者不對以下事項負責：
+- 因使用本工具所導致之資料遺失、帳號限制或內容違規；
+- 任何第三方服務之網路、API 或服務中斷；
+- AI 產生內容之誤用（重要訊息請自行對照原始影片）。
+
+----------------------------------------------------------------
+5. Version / 版本
+----------------------------------------------------------------
+Version 0.7.0 — 2026-12-11
+================================================================

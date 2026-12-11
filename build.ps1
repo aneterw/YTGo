@@ -5,7 +5,11 @@
 param(
     [switch]$NoLibMpv,
     [string]$Version = "0.1.0",
-    [string]$OutputDir = "dist"
+    [string]$OutputDir = "dist",
+    # Official (release) builds run in the GUI subsystem: no debug console
+    # window. Use -Debug to keep a console for log inspection during dev.
+    [switch]$Debug,
+    [switch]$Installer,
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +18,7 @@ Write-Host "=== YTGo Build Script ===" -ForegroundColor Cyan
 Write-Host "Version: $Version" -ForegroundColor Gray
 Write-Host "Output:  $OutputDir" -ForegroundColor Gray
 Write-Host "LibMPV:  $($NoLibMpv.IsPresent ? 'Disabled' : 'Enabled')" -ForegroundColor Gray
+Write-Host "Subsystem: $($Debug ? 'console (debug)' : 'windowsgui (no console)')" -ForegroundColor Gray
 
 # Clean output
 if (Test-Path $OutputDir) {
@@ -28,8 +33,12 @@ $tagStr = $tags -join " "
 
 Write-Host "`nBuilding with tags: $tagStr" -ForegroundColor Yellow
 
-# Build
-$ldflags = "-s -w -X main.buildID=$(Get-Date -Format 'yyyy-MM-dd')"
+# Build. -H windowsgui hides the console window for official builds; the
+# dev/debug build keeps it so log output is visible.
+$ldflags = "-s -w -X main.buildID=$Version"
+if (-not $Debug) {
+    $ldflags = "-H windowsgui " + $ldflags
+}
 $goCmd = "go build -tags `"$tagStr`" -ldflags `"$ldflags`" -o $OutputDir\ytgo.exe ."
 Write-Host "Running: $goCmd" -ForegroundColor Gray
 Invoke-Expression $goCmd

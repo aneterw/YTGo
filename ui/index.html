@@ -140,6 +140,46 @@
     @media (max-width: 1000px) { .video-grid { grid-template-columns: repeat(3, 1fr); } }
     @media (max-width: 700px) { .video-grid { grid-template-columns: repeat(2, 1fr); } }
 
+    /* ===== AI Video Summary page ===== */
+    .summary-page { max-width:920px; margin:0 auto; padding:8px 4px 48px; }
+    .summary-hero { display:grid; grid-template-columns:300px 1fr; gap:22px; align-items:center; padding:22px; background:var(--bg-card); border:1px solid var(--border); border-radius:18px; margin-bottom:18px; }
+    .summary-hero-thumb { border-radius:12px; overflow:hidden; aspect-ratio:16/9; }
+    .summary-hero-thumb img { width:100%; height:100%; object-fit:cover; display:block; }
+    .summary-hero-kicker { font-size:12px; font-weight:800; letter-spacing:.14em; text-transform:uppercase; color:var(--accent); margin-bottom:8px; }
+    .summary-hero-title { font-size:32px; line-height:1.35; font-weight:800; margin:0 0 14px; }
+    .summary-hero-chips { display:flex; gap:8px; flex-wrap:wrap; }
+    .summary-hero-chips .chip { display:inline-flex; align-items:center; gap:6px; padding:5px 14px; border-radius:100px; background:var(--bg-card); background:color-mix(in srgb, var(--accent) 9%, var(--bg-card)); border:1px solid var(--border); border-color:color-mix(in srgb, var(--accent) 35%, var(--border)); font-size:13.5px; font-weight:600; }
+    .summary-hero-chips .chip svg { width:14px; height:14px; color:var(--accent); flex-shrink:0; }
+    .summary-timing { display:flex; align-items:center; gap:8px; font-size:14px; font-weight:600; color:var(--fg-muted); background:var(--bg-card); border:1px solid var(--border); border-radius:100px; padding:7px 16px; width:fit-content; margin:0 auto 24px; }
+    .summary-timing b { color:var(--accent); font-weight:800; }
+    .summary-timing svg { width:15px; height:15px; color:var(--accent); }
+    .summary-content { font-size:22px; line-height:1.95; word-break:break-word; color:var(--fg); color:color-mix(in srgb, var(--fg) 84%, var(--bg-primary)); }
+    .summary-content h2 { font-size:28px; font-weight:800; line-height:1.4; margin:38px 0 14px; padding:8px 0 8px 16px; border-left:5px solid var(--accent); border-radius:0 8px 8px 0; background:var(--bg-card); background:linear-gradient(90deg, color-mix(in srgb, var(--accent) 9%, transparent), transparent 75%); }
+    .summary-content h2:first-child { margin-top:0; }
+    .summary-content p { margin:0 0 16px; }
+    .summary-content ul, .summary-content ol { margin:0 0 20px; padding-left:28px; }
+    .summary-content li { margin:10px 0; }
+    .summary-content li::marker { color:var(--accent); font-weight:700; }
+    .summary-content strong { font-weight:800; color:var(--fg); }
+    .summary-content .kq { color:var(--accent); font-weight:700; background:var(--bg-card); background:color-mix(in srgb, var(--accent) 12%, transparent); border-radius:4px; padding:0 3px; }
+    .summary-content blockquote { margin:0 0 16px; padding:8px 16px; border-left:3px solid var(--border-hover); color:var(--fg-muted); border-radius:0 8px 8px 0; }
+    .summary-content pre.summary-diagram { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:16px 18px; font-size:17px; line-height:1.85; overflow-x:auto; white-space:pre; }
+    .summary-content .sk { height:16px; border-radius:8px; margin:16px 0; background:var(--bg-card); background:linear-gradient(90deg, var(--bg-card) 25%, var(--border) 50%, var(--bg-card) 75%); background-size:200% 100%; animation:summary-shimmer 1.1s linear infinite; }
+    .summary-content .sk.w40 { width:40%; }
+    .summary-content .sk.w70 { width:70%; }
+    @keyframes summary-shimmer { to { background-position:-200% 0; } }
+    .summary-error-card, .summary-cleared-card { display:flex; gap:16px; align-items:flex-start; padding:24px 26px; background:var(--bg-card); border:1px solid var(--border); border-radius:14px; }
+    .summary-error-card { background:color-mix(in srgb, var(--error) 8%, var(--bg-card)); border-color:color-mix(in srgb, var(--error) 40%, var(--border)); }
+    .summary-error-card svg { width:24px; height:24px; color:var(--error); flex-shrink:0; margin-top:4px; }
+    .summary-cleared-card { flex-direction:column; align-items:center; text-align:center; gap:12px; padding:44px 26px; }
+    .summary-cleared-card svg { width:34px; height:34px; color:var(--fg-muted); }
+    .summary-cleared-card p { font-size:16px; color:var(--fg-muted); margin:0; }
+    .summary-error-card div { font-size:15px; line-height:1.8; }
+    .summary-footer { margin-top:38px; padding-top:16px; border-top:1px dashed var(--border); display:flex; gap:22px; flex-wrap:wrap; font-size:14px; color:var(--fg-muted); }
+    .summary-footer b { color:var(--fg); font-weight:700; }
+    @media (max-width: 780px) { .summary-hero { grid-template-columns:1fr; } .summary-hero-thumb { max-width:420px; } .summary-hero-title { font-size:24px; } .summary-content { font-size:19px; } }
+    .ai-sum-badge { position:absolute; right:8px; bottom:40px; padding:3px 9px; font-size:11px; font-weight:800; border-radius:100px; background:linear-gradient(90deg,var(--accent),var(--accent-hover)); color:#000; border:none; cursor:pointer; opacity:0; transition:opacity .15s; z-index:3; }
+    .video-card:hover .ai-sum-badge { opacity:1; }
     .video-card { display: flex; flex-direction: column; height: 100%; background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; cursor: pointer; transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s; }
     .video-card:hover { transform: translateY(-6px); border-color: var(--border-hover); box-shadow: 0 16px 48px var(--shadow-hover); }
     .video-up { cursor: pointer; }
@@ -222,7 +262,7 @@
     .history-progress { height: 3px; background: var(--bg-tertiary); border-radius: 2px; overflow: hidden; margin-top: 8px; }
     .history-progress-bar { height: 100%; background: var(--accent); border-radius: 2px; transition: width 0.3s; }
     .history-actions { position: absolute; top: 8px; right: 8px; display: flex; gap: 8px; opacity: 0; transition: opacity 0.15s; }
-    .history-card:hover .history-actions { opacity: 1; }
+    .video-card:hover .history-actions { opacity: 1; }
     .history-action-btn { width: 32px; height: 32px; border-radius: 8px; background: var(--bg-tertiary); border: 1px solid var(--border); color: var(--fg-muted); display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.15s; }
     .history-action-btn:hover { background: var(--error); border-color: var(--error); color: #fff; }
     .history-action-btn svg { width: 16px; height: 16px; }
@@ -449,6 +489,9 @@
         <span data-i18n="subscriptions.title">訂閱</span>
         <span class="tab-count" id="subCount">0</span>
       </button>
+      <button class="tab" data-tab="summary" role="tab" aria-selected="false">
+        <span data-i18n="summary.tab">AI 總結</span>
+      </button>
       <button class="tab" data-tab="settings" role="tab" aria-selected="false">
         <span data-i18n="settings.title">設定</span>
       </button>
@@ -555,6 +598,27 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <h3 data-i18n="subscriptions.empty">暫無訂閱</h3>
           <p>點擊「新增訂閱」關注你喜歡的頻道</p>
+        </div>
+      </section>
+
+      <!-- AI Video Summary Section -->
+      <section class="section" id="summarySection" role="tabpanel">
+        <div class="section-header">
+          <button class="btn btn-secondary" id="summaryBackBtn" data-i18n="summary.back">返回</button>
+          <h2 class="section-title" data-i18n="summary.title">AI 影片總結</h2>
+          <div class="section-actions">
+            <button class="btn btn-secondary" id="summarySpeakBtn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;vertical-align:-2px;margin-right:6px;"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></svg><span data-i18n="summary.speak">朗讀</span>
+            </button>
+            <button class="btn btn-secondary" id="summaryClearBtn" data-i18n="summary.clear">清除 AI 總結</button>
+            <button class="btn btn-primary" id="summaryRegenBtn" data-i18n="summary.regen">再次總結</button>
+          </div>
+        </div>
+        <div class="summary-page">
+          <article class="summary-hero" id="summaryMeta"></article>
+          <div class="summary-timing" id="summaryTiming"></div>
+          <article class="summary-content" id="summaryContent"></article>
+          <div class="summary-footer" id="summaryFooter"></div>
         </div>
       </section>
 
@@ -762,7 +826,121 @@
             </div>
           </div>
 
+          
           <div class="settings-section">
+            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.3C6.2 13.5 5 11.4 5 9a7 7 0 0 1 7-7z"/><path d="M9 21h6"/></svg> <span data-i18n="settings.ai_summary">AI 影片摘要</span></h3><div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.llm_title">LLM 影片摘要</span>
+                <span class="setting-label-desc" data-i18n="settings.llm_hint">填寫 OpenAI 相容 API 後，影片卡片的「AI 摘要」即可產生內容總結</span>
+              </div>
+              <div class="setting-control">
+                <span id="llmStatus" style="color:var(--fg-muted);font-size:12px;"></span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.llm_base_url">API Base URL</span>
+                <span class="setting-label-desc">例如 https://api.openai.com/v1</span>
+              </div>
+              <div class="setting-control">
+                <input type="text" class="setting-input" id="llmBaseUrl" placeholder="https://api.openai.com/v1">
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.llm_api_key">API Key</span>
+              </div>
+              <div class="setting-control">
+                <input type="password" class="setting-input" id="llmApiKey" placeholder="sk-...">
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.llm_model">Model</span>
+                <span class="setting-label-desc">可用「探測模型」自動列出，推薦使用推理型大模型</span>
+              </div>
+              <div class="setting-control">
+                <input type="text" class="setting-input" id="llmModel" list="llmModels" placeholder="nvidia/nemotron-3-ultra-550b-a55b:free">
+                <datalist id="llmModels"></datalist>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.thinking">思考量</span>
+                <span class="setting-label-desc" data-i18n="settings.thinking_desc">推理型模型會先思考再回答；「低」最快，「高」最深入，「預設」交給模型自己決定</span>
+              </div>
+              <div class="setting-control">
+                <select class="setting-select" id="llmThinking">
+                  <option value="auto" data-i18n="thinking.auto">預設</option>
+                  <option value="low" data-i18n="thinking.low">低</option>
+                  <option value="medium" data-i18n="thinking.medium">中</option>
+                  <option value="high" data-i18n="thinking.high">高</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.llm_actions">連線測試</span>
+                <span class="setting-label-desc">探測此端點提供的模型清單</span>
+              </div>
+              <div class="setting-control">
+                <button class="btn btn-secondary" id="llmListModelsBtn" data-i18n="settings.llm_probe">探測模型</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.summary_lang">摘要語言</span>
+                <span class="setting-label-desc">AI 摘要輸出的語言</span>
+              </div>
+              <div class="setting-control">
+                <select class="setting-select" id="summaryLang">
+                  <option value="zh-Hant" data-i18n="summary_lang.zh-Hant">繁體中文</option>
+                  <option value="zh-Hans" data-i18n="summary_lang.zh-Hans">简体中文</option>
+                  <option value="en" data-i18n="summary_lang.en">English</option>
+                  <option value="ja" data-i18n="summary_lang.ja">日本語</option>
+                </select>
+              </div>
+            </div>
+            
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.tts_voice">朗讀聲線</span>
+                <span class="setting-label-desc" data-i18n="settings.tts_voice_desc">AI 摘要朗讀使用的角色（依摘要語言顯示）</span>
+              </div>
+              <div class="setting-control">
+                <select class="setting-select" id="ttsVoice">
+                  <option value="auto" data-i18n="settings.tts_voice_auto">自動（男聲優先）</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.tts_speed">朗讀速度</span>
+                <span class="setting-label-desc" data-i18n="settings.tts_speed_desc">朗讀播放速率</span>
+              </div>
+              <div class="setting-control">
+                <select class="setting-select" id="ttsSpeed">
+                  <option value="0.85">慢（0.85x）</option>
+                  <option value="1">正常（1x）</option>
+                  <option value="1.15" selected data-i18n="settings.tts_speed_fast">稍快（1.15x）</option>
+                  <option value="1.3">快（1.3x）</option>
+                  <option value="1.5">極快（1.5x）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.summary_prompt">自訂提示詞（可選）</span>
+                <span class="setting-label-desc" data-i18n="settings.summary_prompt_desc">留空使用內建的五段式摘要結構；填寫後以你的提示詞為準</span>
+              </div>
+              <div class="setting-control">
+                <textarea class="setting-input" id="summaryPrompt" rows="6" style="min-width:320px;resize:vertical;" placeholder="留空 = 使用預設摘要結構"></textarea>
+              </div>
+            </div>
+          </div>
+
+<div class="settings-section">
             <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v10H4z"/><path d="M8 19h8"/></svg> <span data-i18n="settings.subtitle">字幕設定</span></h3>
             <div class="setting-row">
               <div class="setting-label">

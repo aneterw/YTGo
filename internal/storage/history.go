@@ -19,6 +19,11 @@ type WatchHistoryItem struct {
 	Duration   float64   `json:"duration"`
 	WatchedAt  time.Time `json:"watched_at"`
 	Page       int       `json:"page"` // For multi-part videos (rare on YouTube)
+	// Enrichment captured at watch time so the history cards can render the
+	// same spec as the search-result video cards (older entries lack these).
+	ViewCount   int64  `json:"view_count,omitempty"`
+	LikeCount   int64  `json:"like_count,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
 }
 
 type KeywordHistoryItem struct {

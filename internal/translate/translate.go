@@ -1,0 +1,474 @@
+// Package translate provides subtitle translation via free web services
+// (Google, Caiyun, Youdao) with no API keys. Lines are chunked into
+// 2000-character batches joined by newlines, with a 450ms gap between
+// requests, and the workload is split across services in parallel.
+package translate
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxChunkChars = 2000
+	requestGap    = 450 * time.Millisecond
+	requestTimout = 30 * time.Second
+)
+
+type chunk struct {
+	lines []string
+}
+
+func chunkLines(lines []string) []chunk {
+	var chunks []chunk
+	cur := chunk{}
+	n := 0
+	for _, line := range lines {
+		if len(cur.lines) > 0 && n+len(line) > maxChunkChars {
+			chunks = append(chunks, cur)
+			cur = chunk{}
+			n = 0
+		}
+		cur.lines = append(cur.lines, line)
+		n += len(line) + 1
+	}
+	if len(cur.lines) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
+var httpClient = &http.Client{Timeout: requestTimout}
+
+func httpPost(ctx context.Context, apiURL string, headers map[string]string, body string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s 回傳 %d: %s", apiURL, resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return data, nil
+}
+
+func httpGet(ctx context.Context, apiURL string, headers map[string]string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s 回傳 %d: %s", apiURL, resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return data, nil
+}
+
+// --- Google ---------------------------------------------------------------
+
+func googleTranslate(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+	out := make(map[string]string, len(lines))
+	for i, chunk := range chunkLines(lines) {
+		if i > 0 {
+			select {
+			case <-time.After(requestGap):
+			case <-ctx.Done():
+				return out, ctx.Err()
+			}
+		}
+		q := url.QueryEscape(strings.Join(chunk.lines, "\n"))
+		u := fmt.Sprintf("https://translate.googleapis.com/translate_a/single?client=gtx&sl=%s&tl=%s&dt=t&q=%s",
+			url.QueryEscape(from), url.QueryEscape(to), q)
+		data, err := httpGet(ctx, u, map[string]string{"User-Agent": browserUA})
+		if err != nil {
+			return out, err
+		}
+		var raw []any
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return out, fmt.Errorf("Google 回應解析失敗: %w", err)
+		}
+		if len(raw) == 0 {
+			return out, fmt.Errorf("Google 回應為空")
+		}
+		segments, _ := raw[0].([]any)
+		var b strings.Builder
+		for _, seg := range segments {
+			parts, _ := seg.([]any)
+			if len(parts) > 0 {
+				if s, ok := parts[0].(string); ok {
+					b.WriteString(s)
+				}
+			}
+		}
+		got := strings.Split(strings.ReplaceAll(b.String(), "\r\n", "\n"), "\n")
+		if len(got) != len(chunk.lines) {
+			return out, fmt.Errorf("Google 行數不符: %d != %d", len(got), len(chunk.lines))
+		}
+		for j, src := range chunk.lines {
+			if t := strings.TrimSpace(got[j]); t != "" && t != src {
+				out[src] = t
+			}
+		}
+	}
+	return out, nil
+}
+
+// --- Caiyun ---------------------------------------------------------------
+
+const caiyunToken = "token:qgemv4jr1y38jyq6vhvi"
+
+var (
+	caiyunMu      sync.Mutex
+	caiyunJWT     string
+	caiyunBrowser string
+)
+
+func caiyunInit(ctx context.Context) error {
+	caiyunMu.Lock()
+	defer caiyunMu.Unlock()
+	if caiyunJWT != "" && caiyunBrowser != "" {
+		return nil
+	}
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return err
+	}
+	browser := hex.EncodeToString(b)
+	headers := map[string]string{
+		"User-Agent":      browserUA,
+		"Referer":         "https://fanyi.caiyunapp.com",
+		"Origin":          "https://fanyi.caiyunapp.com",
+		"Content-Type":    "application/json",
+		"app-name":        "xiaoyi",
+		"device-id":       browser,
+		"os-type":         "web",
+		"os-version":      "",
+		"version":         "4.6.0",
+		"Authorization":   "bearer",
+		"X-Authorization": caiyunToken,
+	}
+	payload, _ := json.Marshal(map[string]string{"browser_id": browser})
+	data, err := httpPost(ctx, "https://api.interpreter.caiyunai.com/v1/user/jwt/generate", headers, string(payload))
+	if err != nil {
+		return err
+	}
+	var result struct {
+		JWT string `json:"jwt"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil || result.JWT == "" {
+		return fmt.Errorf("彩雲 JWT 取得失敗")
+	}
+	caiyunJWT = result.JWT
+	caiyunBrowser = browser
+	return nil
+}
+
+// caiyunDecrypt mirrors the service's ROT-style cipher over base64 text.
+func caiyunDecrypt(cipherText string) (string, error) {
+	const normal = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789=.+-_/"
+	const cipher = "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm0123456789=.+-_/"
+	var b strings.Builder
+	for _, r := range cipherText {
+		if idx := strings.IndexRune(cipher, r); idx >= 0 {
+			b.WriteByte(normal[idx])
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b.String())
+	if err != nil {
+		return "", err
+	}
+	return string(decoded), nil
+}
+
+func caiyunTranslate(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+	if err := caiyunInit(ctx); err != nil {
+		return nil, err
+	}
+	caiyunMu.Lock()
+	browser, jwt := caiyunBrowser, caiyunJWT
+	caiyunMu.Unlock()
+	headers := map[string]string{
+		"User-Agent":      browserUA,
+		"Referer":         "https://fanyi.caiyunapp.com",
+		"Origin":          "https://fanyi.caiyunapp.com",
+		"Content-Type":    "application/json",
+		"app-name":        "xiaoyi",
+		"device-id":       browser,
+		"os-type":         "web",
+		"os-version":      "",
+		"version":         "4.6.0",
+		"Authorization":   "bearer",
+		"X-Authorization": caiyunToken,
+		"T-Authorization": jwt,
+	}
+	out := make(map[string]string, len(lines))
+	// Caiyun natively accepts a source array, so one request can carry many
+	// lines; still cap the payload by characters and keep the request gap.
+	for i, chunk := range chunkLines(lines) {
+		if i > 0 {
+			select {
+			case <-time.After(requestGap):
+			case <-ctx.Done():
+				return out, ctx.Err()
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"browser_id": browser,
+			"source":     chunk.lines,
+			"trans_type": fmt.Sprintf("%s2%s", from, to),
+			"dict":       "true",
+			"cached":     "true",
+			"replaced":   "true",
+			"media":      "text",
+			"os_type":    "web",
+			"request_id": "web_fanyi",
+			"model":      "",
+			"style":      "formal",
+		})
+		data, err := httpPost(ctx, "https://api.interpreter.caiyunai.com/v1/translator", headers, string(payload))
+		if err != nil {
+			return out, err
+		}
+		var result struct {
+			Target []string `json:"target"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil {
+			return out, fmt.Errorf("彩雲回應解析失敗: %w", err)
+		}
+		if len(result.Target) != len(chunk.lines) {
+			return out, fmt.Errorf("彩雲行數不符: %d != %d", len(result.Target), len(chunk.lines))
+		}
+		for j, src := range chunk.lines {
+			if t, err := caiyunDecrypt(result.Target[j]); err == nil {
+				if t = strings.TrimSpace(t); t != "" && t != src {
+					out[src] = t
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// --- Youdao ---------------------------------------------------------------
+
+func youdaoTranslate(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+	headers := map[string]string{
+		"User-Agent":  browserUA,
+		"Referer":     "https://ai.youdao.com/product-fanyi-text.s",
+		"Origin":      "https://ai.youdao.com",
+		"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+		"X-Requested-With": "XMLHttpRequest",
+	}
+	out := make(map[string]string, len(lines))
+	for i, chunk := range chunkLines(lines) {
+		if i > 0 {
+			select {
+			case <-time.After(requestGap):
+			case <-ctx.Done():
+				return out, ctx.Err()
+			}
+		}
+		form := url.Values{"q": {strings.Join(chunk.lines, "\n")}, "from": {from}, "to": {to}}.Encode()
+		data, err := httpPost(ctx, "https://aidemo.youdao.com/trans", headers, form)
+		if err != nil {
+			return out, err
+		}
+		var result struct {
+			Translation []string `json:"translation"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil {
+			return out, fmt.Errorf("有道回應解析失敗: %w", err)
+		}
+		if len(result.Translation) == 0 {
+			return out, fmt.Errorf("有道回應為空")
+		}
+		got := strings.Split(strings.ReplaceAll(result.Translation[0], "\r\n", "\n"), "\n")
+		if len(got) != len(chunk.lines) {
+			return out, fmt.Errorf("有道行數不符: %d != %d", len(got), len(chunk.lines))
+		}
+		for j, src := range chunk.lines {
+			if t := strings.TrimSpace(got[j]); t != "" && t != src {
+				out[src] = t
+			}
+		}
+	}
+	return out, nil
+}
+
+// --- Orchestration --------------------------------------------------------
+
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+
+type serviceFunc func(ctx context.Context, from, to string, lines []string) (map[string]string, error)
+
+// targetLang maps our display language codes to each service's code.
+func targetLang(service, target string) string {
+	switch service {
+	case "google":
+		return mapTarget(target, map[string]string{"zh-Hant": "zh-TW", "zh-TW": "zh-TW"})
+	case "caiyun":
+		return mapTarget(target, map[string]string{"zh-Hant": "zh-Hant", "zh-TW": "zh-Hant"})
+	case "youdao":
+		return mapTarget(target, map[string]string{"zh-Hant": "zh-CHT", "zh-TW": "zh-CHT"})
+	}
+	return target
+}
+
+func mapTarget(target string, mapping map[string]string) string {
+	if v, ok := mapping[target]; ok {
+		return v
+	}
+	return target
+}
+
+func normalizeSource(lang string) string {
+	return strings.TrimSuffix(lang, "-orig")
+}
+
+// Translate translates every line into target. The workload is first split
+// into two halves — Google and Caiyun translate theirs in parallel (2000-char
+// batches, 450ms gap). Any lines a service failed to translate are retried
+// down the fallback chain (the other parallel service first, then Youdao).
+// Returns a source->translation map.
+func Translate(ctx context.Context, from, target string, lines []string) (map[string]string, error) {
+	return translateWith(ctx, from, target, lines, googleTranslate, caiyunTranslate, youdaoTranslate)
+}
+
+func translateWith(
+	ctx context.Context,
+	from, target string,
+	lines []string,
+	google, caiyun, youdao serviceFunc,
+) (map[string]string, error) {
+	unique := make([]string, 0, len(lines))
+	seen := map[string]bool{}
+	for _, line := range lines {
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		unique = append(unique, line)
+	}
+	if len(unique) == 0 {
+		return map[string]string{}, nil
+	}
+	from = normalizeSource(from)
+
+	// Two-way split: even-indexed lines to Google, odd to Caiyun.
+	halves := [][]string{{}, {}}
+	for i, line := range unique {
+		halves[i%2] = append(halves[i%2], line)
+	}
+
+	parallel := []struct {
+		name string
+		fn   serviceFunc
+	}{
+		{"google", google},
+		{"caiyun", caiyun},
+	}
+	results := make([]map[string]string, len(parallel))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for i, svc := range parallel {
+		if len(halves[i]) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, name string, fn serviceFunc, part []string) {
+			defer wg.Done()
+			got, err := fn(ctx, from, targetLang(name, target), part)
+			mu.Lock()
+			defer mu.Unlock()
+			results[i] = got
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}(i, svc.name, svc.fn, halves[i])
+	}
+	wg.Wait()
+
+	merged := map[string]string{}
+	var missing []string
+	for i, part := range halves {
+		for _, line := range part {
+			if t, ok := results[i][line]; ok && t != "" {
+				merged[line] = t
+			} else {
+				missing = append(missing, line)
+			}
+		}
+	}
+
+	// Fallback chain for lines the two parallel services failed to translate:
+	// try the other parallel service first, then Youdao.
+	chain := []struct {
+		name string
+		fn   serviceFunc
+	}{
+		{"caiyun", caiyun},
+		{"google", google},
+		{"youdao", youdao},
+	}
+	for _, svc := range chain {
+		if len(missing) == 0 {
+			break
+		}
+		got, err := svc.fn(ctx, from, targetLang(svc.name, target), missing)
+		failed := make([]string, 0)
+		for _, line := range missing {
+			if t, ok := got[line]; ok && t != "" {
+				merged[line] = t
+			} else {
+				failed = append(failed, line)
+			}
+		}
+		missing = failed
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if len(merged) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, fmt.Errorf("沒有可用的翻譯服務")
+	}
+	return merged, nil
+}

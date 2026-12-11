@@ -20,6 +20,7 @@ import (
 	"ytgo/internal/config"
 	"ytgo/internal/mpv"
 	"ytgo/internal/storage"
+	"ytgo/internal/translate"
 	"ytgo/internal/yt"
 )
 
@@ -1154,8 +1155,24 @@ func (p *PlayerService) autoEnableSubtitle(ctx context.Context, info *yt.VideoIn
 		return
 	}
 
+	// Attach the original ASR subtitle immediately. A translation (LLM or tlang)
+	// can take tens of seconds; the video must not be subtitle-less meanwhile.
+	p.subMu.Lock()
+	p.subCur = asrLang
+	p.subMu.Unlock()
+	p.subAddDirect(origPath)
+
 	cfg, _ := config.Load()
 	if cfg.DualSubtitle && cfg.DualTargetLang != "" && cfg.DualTargetLang != asrLang {
+		if path := p.buildTranslatorDualSubtitle(ctx, origPath, asrLang, cfg.DualTargetLang); path != "" {
+			p.subMu.Lock()
+			p.subCur = asrLang
+			p.subMu.Unlock()
+			p.subAddDirect(path)
+			return
+		}
+		log.Printf("[player] translator dual subtitle failed, falling back to tlang")
+
 		// Find the ASR track to get its base timedtext URL
 		var asrTrack *yt.Subtitle
 		for _, t := range info.AutomaticCaptions[asrLang] {
@@ -1178,11 +1195,6 @@ func (p *PlayerService) autoEnableSubtitle(ctx context.Context, info *yt.VideoIn
 			log.Printf("[player] translation %s unavailable; single ASR", cfg.DualTargetLang)
 		}
 	}
-
-	p.subMu.Lock()
-	p.subCur = asrLang
-	p.subMu.Unlock()
-	p.subAddDirect(origPath)
 }
 
 // getASRSource fetches the reliable ASR original (the "Original" caption).
@@ -1274,6 +1286,85 @@ func (p *PlayerService) buildDualSubtitle(origPath, transPath, asrLang, targetLa
 		return ""
 	}
 	log.Printf("[player] built dual subtitle %s + %s -> %s", asrLang, targetLang, filepath.Base(out))
+	return out
+}
+
+// buildTranslatorDualSubtitle translates the original ASR cues via the free
+// web services (Google / Caiyun in parallel, Youdao as backup) and writes a
+// stacked .vtt (original on top, translation below).
+func (p *PlayerService) buildTranslatorDualSubtitle(ctx context.Context, origPath, asrLang, targetLang string) string {
+	orig, err := os.ReadFile(origPath)
+	if err != nil {
+		log.Printf("[player] read ASR subtitle failed: %v", err)
+		return ""
+	}
+	cues := parseVttCues(orig)
+	if len(cues) == 0 {
+		return ""
+	}
+	lines := make([]string, len(cues))
+	for i, c := range cues {
+		lines[i] = stripVttTags(c.text)
+	}
+	sourceLang := strings.TrimSuffix(asrLang, "-orig")
+	dir := yt.SubtitleDirFor(p.currentVideoID)
+	cachePath := filepath.Join(dir, "llm-translations.json")
+	cache := loadTranslationCache(cachePath)
+	langKey := sourceLang + "->" + targetLang
+	known := cache[langKey]
+	if known == nil {
+		known = map[string]string{}
+	}
+
+	seen := map[string]bool{}
+	pending := make([]string, 0)
+	for _, line := range lines {
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		if known[line] == "" {
+			pending = append(pending, line)
+		}
+	}
+	if len(pending) > 0 {
+		started := time.Now()
+		merged, err := translate.Translate(ctx, sourceLang, targetLang, pending)
+		if err != nil {
+			log.Printf("[player] subtitle translation partial: %v", err)
+		}
+		for line, tr := range merged {
+			known[line] = tr
+		}
+		cache[langKey] = known
+		saveTranslationCache(cachePath, cache)
+		log.Printf("[player] translation cache: %d/%d unique lines translated in %s",
+			len(known), len(seen), time.Since(started).Round(time.Millisecond))
+	}
+
+	translated := make([]string, len(lines))
+	for i, line := range lines {
+		translated[i] = known[line]
+	}
+
+	var b strings.Builder
+	b.WriteString("WEBVTT\n\n")
+	for i, c := range cues {
+		b.WriteString(c.time)
+		if lines[i] != "" {
+			b.WriteString("\n" + lines[i])
+		}
+		if i < len(translated) && translated[i] != "" && translated[i] != lines[i] {
+			b.WriteString("\n" + translated[i])
+		}
+		b.WriteString("\n\n")
+	}
+	out := filepath.Join(dir, "dual-"+sanitizeFileName(asrLang)+"-"+sanitizeFileName(targetLang)+"-tr.vtt")
+	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+		log.Printf("[player] write translator dual subtitle: %v", err)
+		return ""
+	}
+	log.Printf("[player] built translator dual subtitle %s + %s -> %s", asrLang, targetLang, filepath.Base(out))
 	return out
 }
 

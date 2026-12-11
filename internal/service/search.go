@@ -116,6 +116,19 @@ func (SearchService) GetChannelVideosPaged(ctx context.Context, channelID string
 	const perPage = 30
 	const maxCount = 180 // pages 1-6
 
+	// Fast first page: fetch 30 now and top up to 180 in the background so the
+	// channel grid appears immediately while later pages are still loading.
+	if page == 1 {
+		if list, err := yt.YTDLPChannelCached(ctx, channelID, perPage); err == nil && len(list) >= perPage {
+			go yt.YTDLPChannelCached(context.Background(), channelID, maxCount)
+			res := sliceSearchPage(list, "", 1, perPage, maxCount)
+			res.TotalPages = maxCount / perPage
+			res.NextToken = "2"
+			log.Printf("[Channel] OK (fast p1): %d results, bg-filling %d", len(res.Results), maxCount)
+			return res, nil
+		}
+	}
+
 	list, err := yt.YTDLPChannelCached(ctx, channelID, maxCount)
 	if err != nil {
 		return nil, err

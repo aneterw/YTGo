@@ -38,7 +38,6 @@
   "settings.playback": "播放设置",
   "settings.prefer_quality": "偏好画质",
   "settings.prefer_codec": "偏好编码",
-  "settings.allow_akam": "允许 Akamai CDN",
   "settings.auto_play": "自动播放",
   "settings.volume": "默认音量",
   "settings.playback_mode": "播放模式",
@@ -123,5 +122,14 @@
   "toast.token_refreshed": "Token 已更新",
   "settings.hwdec": "GPU 硬件解码",
   "settings.vo_renderer": "渲染后端",
-  "toast.ytdlp_not_found": "找不到 yt-dlp，请先安装"
+  "toast.ytdlp_not_found": "找不到 yt-dlp，请先安装",
+  "subscriptions.official_title": "官方订阅（YouTube 账号）",
+  "subscriptions.official_empty": "YouTube 账号未登录，或无官方订阅",
+  "subscriptions.official_hint": "在「设置」完成 OAuth 登录后，官方订阅会显示在这里",
+  "subscriptions.official_error": "载入官方订阅失败",
+  "subscriptions.local_title": "APP 订阅（本机新增）",
+  "settings.oauth_hint": "在 Google Cloud Console 创建 OAuth 客户端，并将 http://localhost:8080/callback 加入「已授权的重定向 URI」",
+  "settings.oauth_client_id": "OAuth Client ID",
+  "settings.oauth_client_secret": "OAuth Client Secret",
+  "settings.oauth_redirect_uri": "重定向 URI"
 }

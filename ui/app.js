@@ -775,22 +775,31 @@ async function loadYTSubscriptions() {
   }
   renderYTSubscriptions();
   updateSubCounts();
+  const statusEl = document.getElementById('oauthStatus');
+  if (statusEl) {
+    statusEl.textContent = state.ytSubError
+      ? state.ytSubError
+      : (state.ytSubscriptions.length ? `${state.ytSubscriptions.length} 個官方訂閱` : '尚未完成 OAuth 登入');
+  }
 }
 
 function renderYTSubscriptions() {
-  const container = document.getElementById('biliSubList');
-  const empty = document.getElementById('biliSubEmpty');
+  const container = document.getElementById('ytSubList');
+  const empty = document.getElementById('ytSubEmpty');
+  if (!container || !empty) return;
+  const title = empty.querySelector('h3');
+  const hint = empty.querySelector('p');
   const list = state.ytSubscriptions || [];
   if (state.ytSubError) {
-    container.innerHTML = '';
-    empty.style.display = 'flex';
-    empty.innerHTML = '<h3>載入官方訂閱失敗</h3><p>' + escapeHtml(state.ytSubError) + '</p>';
-    return;
+    if (title) title.textContent = i18n.t('subscriptions.official_error');
+    if (hint) hint.textContent = state.ytSubError;
+  } else if (!list.length) {
+    if (title) title.textContent = i18n.t('subscriptions.official_empty');
+    if (hint) hint.textContent = i18n.t('subscriptions.official_hint');
   }
-  if (!list.length) {
+  if (state.ytSubError || !list.length) {
     container.innerHTML = '';
     empty.style.display = 'flex';
-    empty.innerHTML = '<h3>YouTube 帳號未登入，或無官方訂閱</h3>';
     return;
   }
   empty.style.display = 'none';
@@ -873,9 +882,11 @@ function applySettingsToUI(cfg) {
   document.getElementById('playerArgs2').value = cfg.player_args || '';
   document.getElementById('themeSelect').value = cfg.theme || 'dark';
   document.getElementById('languageSelect').value = cfg.language || 'zh-TW';
+  document.getElementById('oauthClientId').value = cfg.oauth_client_id || '';
+  document.getElementById('oauthClientSecret').value = cfg.oauth_client_secret || '';
+  document.getElementById('oauthRedirectUri').value = cfg.oauth_redirect_uri || 'http://localhost:8080/callback';
   document.getElementById('preferQuality').value = cfg.prefer_quality || 1080;
   document.getElementById('preferCodec').value = cfg.prefer_codec || 'av01';
-  document.getElementById('allowAkam').checked = cfg.allow_akam || false;
   document.getElementById('autoPlay').checked = cfg.auto_play !== false;
   document.getElementById('volumeSlider').value = cfg.volume || 100;
   document.getElementById('volumeValue').textContent = (cfg.volume || 100) + '%';
@@ -905,9 +916,11 @@ function collectSettingsFromUI() {
     player_args: isInternal ? '' : document.getElementById('playerArgs2').value,
     theme: document.getElementById('themeSelect').value,
     language: document.getElementById('languageSelect').value,
+    oauth_client_id: (document.getElementById('oauthClientId').value || '').trim(),
+    oauth_client_secret: (document.getElementById('oauthClientSecret').value || '').trim(),
+    oauth_redirect_uri: (document.getElementById('oauthRedirectUri').value || '').trim() || 'http://localhost:8080/callback',
     prefer_quality: parseInt(document.getElementById('preferQuality').value),
     prefer_codec: document.getElementById('preferCodec').value,
-    allow_akam: document.getElementById('allowAkam').checked,
     auto_play: document.getElementById('autoPlay').checked,
     volume: parseFloat(document.getElementById('volumeSlider').value),
     hwdec: document.getElementById('hwdecSelect').value,
@@ -1143,6 +1156,12 @@ function closePlayer() {
   document.body.style.overflow = '';
   mygo.call('PlayerService.Stop').catch(() => {});
   stopPlayerProgress();
+
+  if (state.view === 'channel') {
+    leaveChannel(true);
+  } else if (state.currentTab === 'search' && (!state.videos || !state.videos.length)) {
+    restoreCachedResults();
+  }
 }
 window.closePlayer = closePlayer;
 
@@ -1324,11 +1343,47 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Login/Account
   bindEvent('loginBtn', 'click', () => switchTab('settings'));
   bindEvent('oauthLoginBtn', 'click', async () => {
+    const btn = document.getElementById('oauthLoginBtn');
+    const statusEl = document.getElementById('oauthStatus');
+    const finish = () => { if (btn) btn.disabled = false; };
     try {
-      const url = await mygo.call('LoginService.GetAuthURL');
-      window.open(url, '_blank', 'width=500,height=600');
-      showToast('請在瀏覽器完成登入', 'info');
+      if (btn) btn.disabled = true;
+      if (statusEl) statusEl.textContent = '正在啟動 OAuth 登入…';
+      const url = await mygo.call('LoginService.StartOAuthLogin');
+      window.open(url, '_blank', 'width=520,height=680');
+      if (statusEl) statusEl.textContent = '請在彈出的瀏覽器完成 Google 授權，完成後返回 YTGo…';
+      showToast('請在瀏覽器完成 Google 授權', 'info');
+
+      const deadline = Date.now() + 5 * 60 * 1000;
+      const poll = async () => {
+        try {
+          const res = await mygo.call('LoginService.GetOAuthLoginStatus');
+          if (res && res.status === 'success') {
+            if (statusEl) statusEl.textContent = res.message || '登入成功';
+            showToast('OAuth 登入成功，官方訂閱已匯入', 'success');
+            finish();
+            await loadSettings();
+            await loadYTSubscriptions();
+            return;
+          }
+          if (res && res.status === 'error') {
+            if (statusEl) statusEl.textContent = res.message || 'OAuth 登入失敗';
+            showToast(res.message || 'OAuth 登入失敗', 'error');
+            finish();
+            return;
+          }
+        } catch (e) {}
+        if (Date.now() > deadline) {
+          if (statusEl) statusEl.textContent = 'OAuth 登入逾時，請重試';
+          finish();
+          return;
+        }
+        setTimeout(poll, 1000);
+      };
+      setTimeout(poll, 1000);
     } catch (e) {
+      finish();
+      if (statusEl) statusEl.textContent = e.message || String(e);
       showToast('OAuth 登入失敗: ' + e.message, 'error');
     }
   });

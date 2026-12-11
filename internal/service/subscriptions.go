@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -13,10 +15,17 @@ import (
 type SubscriptionService struct{}
 
 func (SubscriptionService) GetSubscriptions(ctx context.Context) ([]storage.Subscription, error) {
-	subs, err := storage.GetSubscriptions()
+	all, err := storage.GetSubscriptions()
 	if err != nil {
 		return nil, err
 	}
+	subs := make([]storage.Subscription, 0, len(all))
+	for _, s := range all {
+		if !s.IsOfficial {
+			subs = append(subs, s)
+		}
+	}
+
 	cfg, _ := config.Load()
 	apiKey := cfg.APIKey
 	for i := range subs {
@@ -56,10 +65,14 @@ func (SubscriptionService) GetOfficialSubscriptions(ctx context.Context) ([]stor
 		return nil, nil
 	}
 
+	accessToken := cfg.OAuthToken.AccessToken
 	if cfg.IsTokenExpired() {
+		if cfg.OAuthToken.RefreshToken == "" {
+			return nil, fmt.Errorf("OAuth 登入已過期且沒有 Refresh Token，請重新登入")
+		}
 		token, err := yt.RefreshAccessToken(ctx, cfg.OAuthToken.RefreshToken)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("更新 OAuth 登入失敗: %w，請重新登入", err)
 		}
 		cfg.OAuthToken = config.OAuthToken{
 			AccessToken:  token.AccessToken,
@@ -67,15 +80,19 @@ func (SubscriptionService) GetOfficialSubscriptions(ctx context.Context) ([]stor
 			Expiry:       token.Expiry,
 			TokenType:    token.TokenType,
 		}
-		_ = cfg.Save()
+		if err := cfg.Save(); err != nil {
+			log.Printf("[Subscriptions] save refreshed token failed: %v", err)
+		}
+		accessToken = token.AccessToken
 	}
 
-	subs, err := yt.GetSubscriptions(ctx, cfg.OAuthToken.AccessToken)
+	subs, err := yt.GetSubscriptions(ctx, accessToken)
 	if err != nil {
 		return nil, err
 	}
-
-	_ = storage.AddOfficialSubscriptions(subs)
+	if err := storage.ReplaceOfficialSubscriptions(subs); err != nil {
+		log.Printf("[Subscriptions] save official subscriptions failed: %v", err)
+	}
 
 	officialSubs := make([]storage.Subscription, 0, len(subs))
 	now := time.Now()

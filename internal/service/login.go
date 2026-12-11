@@ -2,11 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"ytgo/internal/config"
@@ -18,23 +23,50 @@ type LoginService struct{}
 
 var oauthState = "ytgo_oauth_state"
 
-func (LoginService) GetAuthURL(ctx context.Context) (string, error) {
-	return yt.GetAuthURL(oauthState), nil
+type oauthFlowState struct {
+	mu      sync.Mutex
+	status  string
+	message string
+	state   string
+	gen     uint64
+	codeCh  chan string
+	server  *http.Server
 }
 
-func (LoginService) HandleCallback(ctx context.Context, code, state string) (map[string]string, error) {
-	if state != oauthState {
-		return nil, fmt.Errorf("無效的 OAuth state")
-	}
+var oauthFlow = &oauthFlowState{status: "idle"}
 
+func setOAuthFlow(gen uint64, status, message string) {
+	oauthFlow.mu.Lock()
+	defer oauthFlow.mu.Unlock()
+	if oauthFlow.gen != gen {
+		return
+	}
+	oauthFlow.status = status
+	oauthFlow.message = message
+}
+
+func newOAuthState() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func htmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;")
+	return r.Replace(s)
+}
+
+func exchangeAndStore(ctx context.Context, code string) error {
 	tokenResp, err := yt.ExchangeCode(ctx, code)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	cfg.OAuthToken = config.OAuthToken{
 		AccessToken:  tokenResp.AccessToken,
@@ -43,18 +75,169 @@ func (LoginService) HandleCallback(ctx context.Context, code, state string) (map
 		TokenType:    tokenResp.TokenType,
 	}
 	if err := cfg.Save(); err != nil {
-		return nil, err
+		return err
 	}
 
 	subs, err := yt.GetSubscriptions(ctx, tokenResp.AccessToken)
-	if err == nil {
-		_ = storage.AddOfficialSubscriptions(subs)
+	if err != nil {
+		log.Printf("[Login] import official subscriptions failed: %v", err)
+		return nil
+	}
+	if err := storage.ReplaceOfficialSubscriptions(subs); err != nil {
+		log.Printf("[Login] save official subscriptions failed: %v", err)
+	}
+	return nil
+}
+
+func (LoginService) GetAuthURL(ctx context.Context) (string, error) {
+	if !yt.OAuthCredentialsConfigured() {
+		return "", fmt.Errorf("請先在設定中填入 OAuth Client ID 與 Client Secret")
+	}
+	return yt.GetAuthURL(oauthState), nil
+}
+
+func (LoginService) StartOAuthLogin(ctx context.Context) (string, error) {
+	if !yt.OAuthCredentialsConfigured() {
+		return "", fmt.Errorf("請先在設定中填入 OAuth Client ID 與 Client Secret 並儲存設定")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return "", err
+	}
+	redirect := cfg.OAuthRedirectURI
+	if redirect == "" {
+		redirect = "http://localhost:8080/callback"
+	}
+	u, err := url.Parse(redirect)
+	if err != nil {
+		return "", fmt.Errorf("重新導向 URI 無效: %w", err)
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	callbackPath := u.Path
+	if callbackPath == "" {
+		callbackPath = "/callback"
 	}
 
+	state, err := newOAuthState()
+	if err != nil {
+		return "", err
+	}
+
+	oauthFlow.mu.Lock()
+	gen := oauthFlow.gen + 1
+	oauthFlow.gen = gen
+	if oauthFlow.server != nil {
+		_ = oauthFlow.server.Close()
+		oauthFlow.server = nil
+	}
+	oauthFlow.state = state
+	oauthFlow.status = "pending"
+	oauthFlow.message = "等待瀏覽器完成 Google 授權…"
+	oauthFlow.codeCh = make(chan string, 1)
+	codeCh := oauthFlow.codeCh
+	oauthFlow.mu.Unlock()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if e := r.URL.Query().Get("error"); e != "" {
+			_, _ = io.WriteString(w, "<h2>授權失敗</h2><p>"+htmlEscape(e)+"</p><p>請關閉此視窗並返回 YTGo。</p>")
+			setOAuthFlow(gen, "error", "Google 授權失敗: "+e)
+			return
+		}
+		code := r.URL.Query().Get("code")
+		if code == "" || r.URL.Query().Get("state") != state {
+			_, _ = io.WriteString(w, "<h2>授權失敗</h2><p>無效的授權回應，請返回 YTGo 重試。</p>")
+			setOAuthFlow(gen, "error", "無效的 OAuth 回應，請重新登入")
+			return
+		}
+		_, _ = io.WriteString(w, "<h2>授權成功</h2><p>請關閉此視窗並返回 YTGo。</p>")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case codeCh <- code:
+		default:
+		}
+	})
+
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		setOAuthFlow(gen, "error", "無法啟動本機回調伺服器: "+err.Error())
+		return "", fmt.Errorf("無法監聽連接埠 %s（請確認沒有其他程式佔用）: %w", port, err)
+	}
+	srv := &http.Server{Handler: mux}
+	oauthFlow.mu.Lock()
+	oauthFlow.server = srv
+	oauthFlow.mu.Unlock()
+
+	go func() { _ = srv.Serve(ln) }()
+	go func() {
+		select {
+		case code := <-codeCh:
+			ctx2, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			if err := exchangeAndStore(ctx2, code); err != nil {
+				setOAuthFlow(gen, "error", "OAuth 登入失敗: "+err.Error())
+			} else {
+				setOAuthFlow(gen, "success", "OAuth 登入成功，官方訂閱已匯入")
+			}
+			cancel()
+		case <-time.After(5 * time.Minute):
+			setOAuthFlow(gen, "error", "OAuth 登入逾時，請重試")
+		}
+		oauthFlow.mu.Lock()
+		if oauthFlow.server == srv {
+			oauthFlow.server = nil
+		}
+		oauthFlow.mu.Unlock()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = srv.Shutdown(shutdownCtx)
+		cancel()
+	}()
+
+	return yt.GetAuthURL(state), nil
+}
+
+func (LoginService) GetOAuthLoginStatus(ctx context.Context) (map[string]string, error) {
+	oauthFlow.mu.Lock()
+	defer oauthFlow.mu.Unlock()
 	return map[string]string{
-		"access_token":  tokenResp.AccessToken,
-		"refresh_token": tokenResp.RefreshToken,
+		"status":  oauthFlow.status,
+		"message": oauthFlow.message,
 	}, nil
+}
+
+func (LoginService) CancelOAuthLogin(ctx context.Context) error {
+	oauthFlow.mu.Lock()
+	oauthFlow.gen++
+	oauthFlow.status = "idle"
+	oauthFlow.message = ""
+	srv := oauthFlow.server
+	oauthFlow.server = nil
+	oauthFlow.mu.Unlock()
+	if srv != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = srv.Shutdown(shutdownCtx)
+		cancel()
+	}
+	return nil
+}
+
+func (LoginService) HandleCallback(ctx context.Context, code, state string) (map[string]string, error) {
+	if state != oauthState {
+		return nil, fmt.Errorf("無效的 OAuth state")
+	}
+	if err := exchangeAndStore(ctx, code); err != nil {
+		return nil, err
+	}
+	return map[string]string{"status": "success"}, nil
 }
 
 func (LoginService) RefreshTokenIfNeeded(ctx context.Context) (*config.OAuthToken, error) {
@@ -165,9 +348,7 @@ func (LoginService) SaveAPIKey(ctx context.Context, apiKey string) error {
 }
 
 func (LoginService) StartOAuthServer(ctx context.Context) (string, error) {
-	// 簡單的本地 HTTP 伺服器接收 OAuth 回調
-	// 實際上 mygo 可能有更好的方式，這裡先留接口
-	return "", fmt.Errorf("請使用外部瀏覽器完成 OAuth")
+	return (LoginService{}).StartOAuthLogin(ctx)
 }
 
 func (LoginService) ExchangeCode(ctx context.Context, code string) (map[string]string, error) {
@@ -181,18 +362,31 @@ type OAuthConfig struct {
 }
 
 func (LoginService) GetOAuthConfig(ctx context.Context) (*OAuthConfig, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
 	return &OAuthConfig{
-		ClientID:     "YOUR_CLIENT_ID",
-		ClientSecret: "YOUR_CLIENT_SECRET",
-		RedirectURI:  "http://localhost:8080/callback",
+		ClientID:     cfg.OAuthClientID,
+		ClientSecret: cfg.OAuthClientSecret,
+		RedirectURI:  cfg.OAuthRedirectURI,
 	}, nil
 }
 
-func (LoginService) SetOAuthConfig(ctx context.Context, cfg *OAuthConfig) error {
-	// 更新 yt.OAuth2Config
-	yt.OAuth2Config.ClientID = cfg.ClientID
-	yt.OAuth2Config.ClientSecret = cfg.ClientSecret
-	yt.OAuth2Config.RedirectURL = cfg.RedirectURI
+func (LoginService) SetOAuthConfig(ctx context.Context, oauthCfg *OAuthConfig) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	cfg.OAuthClientID = oauthCfg.ClientID
+	cfg.OAuthClientSecret = oauthCfg.ClientSecret
+	if oauthCfg.RedirectURI != "" {
+		cfg.OAuthRedirectURI = oauthCfg.RedirectURI
+	}
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	yt.SyncOAuthConfig()
 	return nil
 }
 
@@ -230,61 +424,22 @@ func (LoginService) PollQRCode(ctx context.Context, qrcodeKey string) (*LoginPol
 	return nil, fmt.Errorf("不支援")
 }
 
-func StartLocalCallbackServer(port int) (string, error) {
-	codeChan := make(chan string, 1)
-	errChan := make(chan error, 1)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
-		code := r.URL.Query().Get("code")
-		state := r.URL.Query().Get("state")
-		if code != "" && state == oauthState {
-			codeChan <- code
-			w.Write([]byte("登入成功！請關閉此視窗並返回 YTGo。"))
-		} else {
-			errChan <- fmt.Errorf("無效的回調參數")
-			http.Error(w, "Invalid callback", 400)
-		}
-	})
-
-	server := &http.Server{
-		Addr:    fmt.Sprintf(":%d", port),
-		Handler: mux,
-	}
-
-	go func() {
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			errChan <- err
-		}
-	}()
-
-	select {
-	case code := <-codeChan:
-		server.Close()
-		return code, nil
-	case err := <-errChan:
-		server.Close()
-		return "", err
-	case <-time.After(3 * time.Minute):
-		server.Close()
-		return "", fmt.Errorf("OAuth 逾時")
-	}
-}
-
 func OpenBrowser(url string) error {
 	return nil // mygo 會處理
 }
 
 func BuildOAuthURL() string {
+	cfg, _ := config.Load()
 	u, _ := url.Parse("https://accounts.google.com/o/oauth2/v2/auth")
 	q := u.Query()
-	q.Set("client_id", "YOUR_CLIENT_ID")
-	q.Set("redirect_uri", "http://localhost:8080/callback")
+	q.Set("client_id", cfg.OAuthClientID)
+	redirect := cfg.OAuthRedirectURI
+	if redirect == "" {
+		redirect = "http://localhost:8080/callback"
+	}
+	q.Set("redirect_uri", redirect)
 	q.Set("response_type", "code")
-	q.Set("scope", strings.Join([]string{
-		"https://www.googleapis.com/auth/youtube.readonly",
-		"https://www.googleapis.com/auth/youtubepartner",
-	}, " "))
+	q.Set("scope", "https://www.googleapis.com/auth/youtube.readonly")
 	q.Set("access_type", "offline")
 	q.Set("prompt", "consent")
 	q.Set("state", oauthState)

@@ -38,7 +38,6 @@
   "settings.playback": "播放設定",
   "settings.prefer_quality": "偏好畫質",
   "settings.prefer_codec": "偏好編碼",
-  "settings.allow_akam": "允許 Akamai CDN",
   "settings.auto_play": "自動播放",
   "settings.volume": "預設音量",
   "settings.playback_mode": "播放模式",
@@ -123,5 +122,14 @@
   "toast.token_refreshed": "Token 已更新",
   "settings.hwdec": "GPU 硬體解碼",
   "settings.vo_renderer": "渲染後端",
-  "toast.ytdlp_not_found": "找不到 yt-dlp，請先安裝"
+  "toast.ytdlp_not_found": "找不到 yt-dlp，請先安裝",
+  "subscriptions.official_title": "官方訂閱（YouTube 帳號）",
+  "subscriptions.official_empty": "YouTube 帳號未登入，或無官方訂閱",
+  "subscriptions.official_hint": "在「設定」完成 OAuth 登入後，官方訂閱會顯示在這裡",
+  "subscriptions.official_error": "載入官方訂閱失敗",
+  "subscriptions.local_title": "APP 訂閱（本機新增）",
+  "settings.oauth_hint": "在 Google Cloud Console 建立 OAuth 用戶端，並將 http://localhost:8080/callback 加入「已授權的重新導向 URI」",
+  "settings.oauth_client_id": "OAuth Client ID",
+  "settings.oauth_client_secret": "OAuth Client Secret",
+  "settings.oauth_redirect_uri": "重新導向 URI"
 }

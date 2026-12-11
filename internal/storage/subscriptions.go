@@ -265,3 +265,38 @@ func ClearOfficialSubscriptions() error {
 	subscriptions = filtered
 	return saveSubscriptions()
 }
+
+func ReplaceOfficialSubscriptions(subs []yt.Subscription) error {
+	if err := loadSubscriptions(); err != nil {
+		return err
+	}
+	subMutex.Lock()
+	defer subMutex.Unlock()
+
+	kept := make([]Subscription, 0, len(subscriptions))
+	existing := make(map[string]bool)
+	for _, sub := range subscriptions {
+		if sub.IsOfficial {
+			continue
+		}
+		kept = append(kept, sub)
+		existing[sub.ChannelID] = true
+	}
+
+	now := time.Now()
+	for _, s := range subs {
+		if s.ChannelID == "" || existing[s.ChannelID] {
+			continue
+		}
+		kept = append(kept, Subscription{
+			ChannelID:    s.ChannelID,
+			Name:         s.Name,
+			Avatar:       s.Avatar,
+			SubscribedAt: now,
+			IsOfficial:   true,
+		})
+		existing[s.ChannelID] = true
+	}
+	subscriptions = kept
+	return saveSubscriptions()
+}

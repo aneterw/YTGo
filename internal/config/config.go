@@ -17,6 +17,9 @@ type Config struct {
 
 	APIKey         string `json:"api_key"`
 	OAuthToken     OAuthToken `json:"oauth_token"`
+	OAuthClientID     string `json:"oauth_client_id"`
+	OAuthClientSecret string `json:"oauth_client_secret"`
+	OAuthRedirectURI  string `json:"oauth_redirect_uri"`
 	CookiesAll     map[string]string `json:"cookies_all,omitempty"`
 
 	Theme         string  `json:"theme"`
@@ -26,7 +29,6 @@ type Config struct {
 	DefaultSubLang string `json:"default_sub_lang"`
 	PreferQuality int     `json:"prefer_quality"`
 	PreferCodec   string  `json:"prefer_codec"`
-	AllowAkam     bool    `json:"allow_akam"`
 	AutoPlay      bool    `json:"auto_play"`
 	Volume        float64 `json:"volume"`
 
@@ -46,6 +48,7 @@ var defaultConfig = Config{
 	PlayerArgs:    "",
 	UseInternal:   true,
 	PlaybackMode:  "internal",
+	OAuthRedirectURI: "http://localhost:8080/callback",
 	Theme:         "dark",
 	Language:      "zh-TW",
 	DualSubtitle:  false,
@@ -53,7 +56,6 @@ var defaultConfig = Config{
 	DefaultSubLang: "",
 	PreferQuality: 1080,
 	PreferCodec:   "av01",
-	AllowAkam:     false,
 	AutoPlay:      true,
 	Volume:        100,
 	Hwdec:         "d3d11va-copy",
@@ -87,16 +89,21 @@ func Load() (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &defaultConfig, nil
+			cfg := defaultConfig
+			return &cfg, nil
 		}
 		return nil, err
 	}
 
 	var cfg Config
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return &defaultConfig, nil
+		fallback := defaultConfig
+		return &fallback, nil
 	}
 
+	if cfg.OAuthRedirectURI == "" {
+		cfg.OAuthRedirectURI = defaultConfig.OAuthRedirectURI
+	}
 	if cfg.Language == "" {
 		cfg.Language = defaultConfig.Language
 	}

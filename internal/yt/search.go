@@ -345,6 +345,9 @@ func YTDLPChannel(ctx context.Context, channelID string, count int) ([]VideoResu
 	if count <= 0 {
 		count = 30
 	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
 	url := fmt.Sprintf("https://www.youtube.com/channel/%s/videos", channelID)
 	args := []string{
 		"--flat-playlist",
@@ -352,7 +355,7 @@ func YTDLPChannel(ctx context.Context, channelID string, count int) ([]VideoResu
 		"--no-download",
 		"--no-warnings",
 		"--ignore-errors",
-		fmt.Sprintf("--max-downloads=%d", count),
+		fmt.Sprintf("--playlist-end=%d", count),
 		url,
 	}
 	if cacheDir := ytdlpCacheDir(); cacheDir != "" {

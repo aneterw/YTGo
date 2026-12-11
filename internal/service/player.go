@@ -493,8 +493,8 @@ func (p *PlayerService) buildStreamList(info *yt.VideoInfo, cfg *config.Config) 
 	}
 
 	internal := p.playbackMode == PlaybackInternal
-	sortFormats(videoFormats, cfg.PreferQuality, cfg.PreferCodec, cfg.AllowAkam)
-	sortAudioFormats(audioFormats, cfg.AllowAkam)
+	sortFormats(videoFormats, cfg.PreferQuality, cfg.PreferCodec)
+	sortAudioFormats(audioFormats)
 	p.audioCandidates = audioFormats
 
 	var topAudio yt.Format
@@ -576,7 +576,7 @@ func (p *PlayerService) buildStreamList(info *yt.VideoInfo, cfg *config.Config) 
 	return streams, nil
 }
 
-func sortFormats(formats []yt.Format, preferQuality int, preferCodec string, allowAkam bool) {
+func sortFormats(formats []yt.Format, preferQuality int, preferCodec string) {
 	codecRank := func(codec string) int {
 		c := strings.ToLower(codec)
 		switch {
@@ -591,20 +591,8 @@ func sortFormats(formats []yt.Format, preferQuality int, preferCodec string, all
 		}
 	}
 
-	isAkam := func(u string) bool {
-		lu := strings.ToLower(u)
-		return strings.Contains(lu, "googlevideo.com") && (strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
-	}
-
 	sort.SliceStable(formats, func(i, j int) bool {
 		fi, fj := formats[i], formats[j]
-		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
-		if akami != akamj {
-			if allowAkam {
-				return akami
-			}
-			return !akami
-		}
 		// Prefer a tier at or below the target quality; only go above when
 		// nothing fits. This stops a higher-res AV1 tier (e.g. 1440P) from
 		// beating a lower-res AVC tier (e.g. 720P) when preferQuality=1080.
@@ -626,12 +614,7 @@ func sortFormats(formats []yt.Format, preferQuality int, preferCodec string, all
 	})
 }
 
-func sortAudioFormats(formats []yt.Format, allowAkam bool) {
-	isAkam := func(u string) bool {
-		lu := strings.ToLower(u)
-		return strings.Contains(lu, "googlevideo.com") && (strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
-	}
-
+func sortAudioFormats(formats []yt.Format) {
 	codecPref := func(c string) int {
 		cl := strings.ToLower(c)
 		if strings.Contains(cl, "opus") { return 0 }
@@ -641,13 +624,6 @@ func sortAudioFormats(formats []yt.Format, allowAkam bool) {
 
 	sort.SliceStable(formats, func(i, j int) bool {
 		fi, fj := formats[i], formats[j]
-		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
-		if akami != akamj {
-			if allowAkam {
-				return akami
-			}
-			return !akami
-		}
 		if codecPref(fi.ACodec) != codecPref(fj.ACodec) {
 			return codecPref(fi.ACodec) < codecPref(fj.ACodec)
 		}
@@ -1245,15 +1221,18 @@ func (p *PlayerService) getASRSource(ctx context.Context, info *yt.VideoInfo) (s
 		log.Printf("[player] default sub lang %s unavailable, falling back to ASR", cfg.DefaultSubLang)
 	}
 
-	asrLang := fewestAutoCaptionKey(info)
-	if asrLang == "" {
+	candidates := asrCandidates(info)
+	if len(candidates) == 0 {
 		return "", "", fmt.Errorf("no ASR source")
 	}
-	path := p.subtitleFilePath(ctx, "a:"+asrLang)
-	if path == "" {
-		return "", "", fmt.Errorf("ASR %s unavailable", asrLang)
+	var lastLang string
+	for _, asrLang := range candidates {
+		lastLang = asrLang
+		if path := p.subtitleFilePath(ctx, "a:"+asrLang); path != "" {
+			return path, asrLang, nil
+		}
 	}
-	return path, asrLang, nil
+	return "", "", fmt.Errorf("ASR %s unavailable", lastLang)
 }
 
 // getTranslationViaTlang fetches the ASR translation by appending &tlang=
@@ -1361,7 +1340,7 @@ func subtitleTracksFor(info *yt.VideoInfo) []yt.Subtitle {
 	//    original has one; auto-translations have many). Using info.Language
 	//    directly (e.g. "zh-Hant") often isn't the fetchable key (YouTube may
 	//    store it as "zh-TW"), so we detect the real source key instead.
-	if srcKey := fewestAutoCaptionKey(info); srcKey != "" {
+	if srcKey := asrSourceKey(info); srcKey != "" {
 		add(yt.Subtitle{Language: "a:" + srcKey, Name: "原聲 " + subLabel(srcKey), URL: pickSubtitleURL(info.AutomaticCaptions[srcKey]), IsAuto: true})
 	} else if m := info.Subtitles[info.Language]; len(m) > 0 && info.Language != "" {
 		add(yt.Subtitle{Language: "m:" + info.Language, Name: "原聲 " + subLabel(info.Language), URL: pickSubtitleURL(m), IsAuto: false})
@@ -1420,21 +1399,60 @@ func subLabel(code string) string {
 	return code
 }
 
-// fewestAutoCaptionKey picks the auto-caption key with the fewest format
-// variants — that's the original ASR caption (auto-translations carry many
-// variants, the source usually just one). Empty if the video has no auto
-// captions.
-func fewestAutoCaptionKey(info *yt.VideoInfo) string {
-	best, bestN := "", -1
-	for k, list := range info.AutomaticCaptions {
-		if len(list) == 0 {
-			continue
+// asrCandidates returns auto-caption keys in priority order. The video's
+// source language comes first: YouTube stores the original ASR as "<source>-orig"
+// (or just "<source>"), while translations get their own language keys. This
+// avoids picking a random translation (e.g. "ko") for a Japanese video.
+func asrCandidates(info *yt.VideoInfo) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		if k == "" || seen[k] || len(info.AutomaticCaptions[k]) == 0 {
+			return
 		}
-		if bestN < 0 || len(list) < bestN {
-			best, bestN = k, len(list)
-		}
+		seen[k] = true
+		out = append(out, k)
 	}
-	return best
+
+	src := strings.TrimSpace(info.Language)
+	normalized := strings.ToLower(strings.ReplaceAll(src, "_", "-"))
+	add(src + "-orig")
+	add(normalized + "-orig")
+	add(src)
+	add(normalized)
+	if i := strings.IndexByte(normalized, '-'); i > 0 {
+		base := normalized[:i]
+		add(base + "-orig")
+		add(base)
+	}
+
+	// Deterministic fallback: fewest format variants first (the original usually
+	// has one), prefer "-orig" keys, then sort by name so map order cannot
+	// make two calls pick different languages for the same video.
+	keys := mapKeys(info.AutomaticCaptions)
+	sort.SliceStable(keys, func(i, j int) bool {
+		ni, nj := len(info.AutomaticCaptions[keys[i]]), len(info.AutomaticCaptions[keys[j]])
+		if ni != nj {
+			return ni < nj
+		}
+		oi, oj := strings.HasSuffix(keys[i], "-orig"), strings.HasSuffix(keys[j], "-orig")
+		if oi != oj {
+			return oi
+		}
+		return keys[i] < keys[j]
+	})
+	for _, k := range keys {
+		add(k)
+	}
+	return out
+}
+
+func asrSourceKey(info *yt.VideoInfo) string {
+	c := asrCandidates(info)
+	if len(c) == 0 {
+		return ""
+	}
+	return c[0]
 }
 
 func mapKeys(m map[string][]yt.Subtitle) []string {
@@ -1864,7 +1882,7 @@ func (p *PlayerService) GetPlayURL(ctx context.Context, videoID string, cid int6
 
 func (p *PlayerService) SelectStream(ctx context.Context, data *yt.VideoInfo) (*yt.SelectedStream, error) {
 	cfg, _ := config.Load()
-	return yt.SelectStream(data, cfg.PreferQuality, cfg.PreferCodec, cfg.AllowAkam)
+	return yt.SelectStream(data, cfg.PreferQuality, cfg.PreferCodec)
 }
 
 func (p *PlayerService) AddWatchHistory(ctx context.Context, item storage.WatchHistoryItem) error {

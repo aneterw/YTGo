@@ -271,7 +271,7 @@ func classifyFormats(info *VideoInfo) {
 	}
 }
 
-func SelectStream(info *VideoInfo, preferQuality int, preferCodec string, allowAkam bool) (*SelectedStream, error) {
+func SelectStream(info *VideoInfo, preferQuality int, preferCodec string) (*SelectedStream, error) {
 	var videoFormats, audioFormats []Format
 
 	for i := range info.Formats {
@@ -296,8 +296,8 @@ func SelectStream(info *VideoInfo, preferQuality int, preferCodec string, allowA
 		return nil, fmt.Errorf("無可用影片串流")
 	}
 
-	sortFormats(videoFormats, preferQuality, preferCodec, allowAkam)
-	sortAudioFormats(audioFormats, allowAkam)
+	sortFormats(videoFormats, preferQuality, preferCodec)
+	sortAudioFormats(audioFormats)
 
 	bestVideo := videoFormats[0]
 	var bestAudio Format
@@ -334,7 +334,7 @@ func SelectStream(info *VideoInfo, preferQuality int, preferCodec string, allowA
 	}, nil
 }
 
-func sortFormats(formats []Format, preferQuality int, preferCodec string, allowAkam bool) {
+func sortFormats(formats []Format, preferQuality int, preferCodec string) {
 	codecRank := func(codec string) int {
 		c := strings.ToLower(codec)
 		switch {
@@ -349,23 +349,8 @@ func sortFormats(formats []Format, preferQuality int, preferCodec string, allowA
 		}
 	}
 
-	isAkam := func(u string) bool {
-		lu := strings.ToLower(u)
-		return strings.Contains(lu, "googlevideo.com/videoplayback") && 
-			(strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
-	}
-
 	sort.SliceStable(formats, func(i, j int) bool {
 		fi, fj := formats[i], formats[j]
-
-		// 過濾 Akamai (googlevideo 的某些參數)
-		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
-		if akami != akamj {
-			if allowAkam {
-				return akami // 允許則優先 Akamai
-			}
-			return !akami // 不允許則優先非 Akamai
-		}
 
 		// 畫質優先：越接近 preferQuality 越好
 		heightDiffI := abs(fi.Height - preferQuality)
@@ -385,22 +370,9 @@ func sortFormats(formats []Format, preferQuality int, preferCodec string, allowA
 	})
 }
 
-func sortAudioFormats(formats []Format, allowAkam bool) {
-	isAkam := func(u string) bool {
-		lu := strings.ToLower(u)
-		return strings.Contains(lu, "googlevideo.com/videoplayback") &&
-			(strings.Contains(lu, "mn=") || strings.Contains(lu, "mm="))
-	}
-
+func sortAudioFormats(formats []Format) {
 	sort.SliceStable(formats, func(i, j int) bool {
 		fi, fj := formats[i], formats[j]
-		akami, akamj := isAkam(fi.URL), isAkam(fj.URL)
-		if akami != akamj {
-			if allowAkam {
-				return akami
-			}
-			return !akami
-		}
 		// 優先高頻寬、opus > aac > mp4a
 		codecPref := func(c string) int {
 			cl := strings.ToLower(c)

@@ -4,26 +4,52 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+
+	"ytgo/internal/config"
 )
 
 var (
 	OAuth2Config = &oauth2.Config{
-		ClientID:     "YOUR_CLIENT_ID",
-		ClientSecret: "YOUR_CLIENT_SECRET",
+		ClientID:     "",
+		ClientSecret: "",
 		RedirectURL:  "http://localhost:8080/callback",
 		Scopes: []string{
 			"https://www.googleapis.com/auth/youtube.readonly",
-			"https://www.googleapis.com/auth/youtubepartner",
 		},
 		Endpoint: google.Endpoint,
 	}
 )
+
+var subscriptionsEndpoint = "https://www.googleapis.com/youtube/v3/subscriptions"
+
+func SyncOAuthConfig() {
+	cfg, err := config.Load()
+	if err != nil {
+		return
+	}
+	OAuth2Config.ClientID = cfg.OAuthClientID
+	OAuth2Config.ClientSecret = cfg.OAuthClientSecret
+	if cfg.OAuthRedirectURI != "" {
+		OAuth2Config.RedirectURL = cfg.OAuthRedirectURI
+	}
+}
+
+func OAuthCredentialsConfigured() bool {
+	cfg, err := config.Load()
+	if err != nil {
+		return false
+	}
+	return cfg.OAuthClientID != "" && !strings.HasPrefix(cfg.OAuthClientID, "YOUR_") &&
+		cfg.OAuthClientSecret != "" && !strings.HasPrefix(cfg.OAuthClientSecret, "YOUR_")
+}
 
 type TokenResponse struct {
 	AccessToken  string `json:"access_token"`
@@ -33,10 +59,15 @@ type TokenResponse struct {
 }
 
 func GetAuthURL(state string) string {
-	return OAuth2Config.AuthCodeURL(state, oauth2.AccessTypeOffline)
+	SyncOAuthConfig()
+	return OAuth2Config.AuthCodeURL(state,
+		oauth2.AccessTypeOffline,
+		oauth2.SetAuthURLParam("prompt", "consent"),
+	)
 }
 
 func ExchangeCode(ctx context.Context, code string) (*TokenResponse, error) {
+	SyncOAuthConfig()
 	token, err := OAuth2Config.Exchange(ctx, code)
 	if err != nil {
 		return nil, err
@@ -50,6 +81,10 @@ func ExchangeCode(ctx context.Context, code string) (*TokenResponse, error) {
 }
 
 func RefreshAccessToken(ctx context.Context, refreshToken string) (*TokenResponse, error) {
+	SyncOAuthConfig()
+	if OAuth2Config.ClientID == "" || strings.HasPrefix(OAuth2Config.ClientID, "YOUR_") {
+		return nil, fmt.Errorf("尚未設定 OAuth Client ID，請先在設定中完成 OAuth 設定")
+	}
 	token := &oauth2.Token{
 		RefreshToken: refreshToken,
 		Expiry:       time.Now().Add(-time.Hour),
@@ -68,48 +103,70 @@ func RefreshAccessToken(ctx context.Context, refreshToken string) (*TokenRespons
 
 func GetSubscriptions(ctx context.Context, accessToken string) ([]Subscription, error) {
 	client := &http.Client{}
-	req, _ := http.NewRequestWithContext(ctx, "GET", "https://www.googleapis.com/youtube/v3/subscriptions?part=snippet&mine=true&maxResults=50", nil)
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Accept", "application/json")
+	subs := make([]Subscription, 0)
+	pageToken := ""
+	seenTokens := map[string]bool{}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Items []struct {
-			Snippet struct {
-				ResourceID struct {
-					ChannelID string `json:"channelId"`
-				} `json:"resourceId"`
-				Title        string `json:"title"`
-				Description  string `json:"description"`
-				Thumbnails   struct {
-					Default struct{ URL string } `json:"default"`
-					High    struct{ URL string } `json:"high"`
-				} `json:"thumbnails"`
-			} `json:"snippet"`
-		} `json:"items"`
-		NextPageToken string `json:"nextPageToken"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, err
-	}
-
-	subs := make([]Subscription, 0, len(result.Items))
-	for _, item := range result.Items {
-		avatar := item.Snippet.Thumbnails.High.URL
-		if avatar == "" {
-			avatar = item.Snippet.Thumbnails.Default.URL
+	for page := 0; page < 100; page++ {
+		u := subscriptionsEndpoint + "?part=snippet&mine=true&maxResults=50"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
 		}
-		subs = append(subs, Subscription{
-			ChannelID: item.Snippet.ResourceID.ChannelID,
-			Name:      item.Snippet.Title,
-			Avatar:    avatar,
-		})
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+			resp.Body.Close()
+			return nil, fmt.Errorf("YouTube API 回傳 %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+
+		var result struct {
+			Items []struct {
+				Snippet struct {
+					ResourceID struct {
+						ChannelID string `json:"channelId"`
+					} `json:"resourceId"`
+					Title      string `json:"title"`
+					Thumbnails struct {
+						Default struct{ URL string } `json:"default"`
+						High    struct{ URL string } `json:"high"`
+					} `json:"thumbnails"`
+				} `json:"snippet"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		resp.Body.Close()
+
+		for _, item := range result.Items {
+			avatar := item.Snippet.Thumbnails.High.URL
+			if avatar == "" {
+				avatar = item.Snippet.Thumbnails.Default.URL
+			}
+			subs = append(subs, Subscription{
+				ChannelID: item.Snippet.ResourceID.ChannelID,
+				Name:      item.Snippet.Title,
+				Avatar:    avatar,
+			})
+		}
+
+		if result.NextPageToken == "" || seenTokens[result.NextPageToken] {
+			break
+		}
+		seenTokens[result.NextPageToken] = true
+		pageToken = result.NextPageToken
 	}
 	return subs, nil
 }

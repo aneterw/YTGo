@@ -38,7 +38,6 @@
   "settings.playback": "Playback Settings",
   "settings.prefer_quality": "Preferred Quality",
   "settings.prefer_codec": "Preferred Codec",
-  "settings.allow_akam": "Allow Akamai CDN",
   "settings.auto_play": "Auto Play",
   "settings.volume": "Default Volume",
   "settings.playback_mode": "Playback Mode",
@@ -123,5 +122,14 @@
   "toast.token_refreshed": "Token refreshed",
   "settings.hwdec": "GPU Hardware Decoding",
   "settings.vo_renderer": "Video Output Backend",
-  "toast.ytdlp_not_found": "yt-dlp not found, please install"
+  "toast.ytdlp_not_found": "yt-dlp not found, please install",
+  "subscriptions.official_title": "Official Subscriptions (YouTube account)",
+  "subscriptions.official_empty": "Not signed in to YouTube, or no official subscriptions",
+  "subscriptions.official_hint": "Sign in with OAuth in Settings to see your official subscriptions here",
+  "subscriptions.official_error": "Failed to load official subscriptions",
+  "subscriptions.local_title": "APP Subscriptions (added locally)",
+  "settings.oauth_hint": "Create an OAuth client in Google Cloud Console and add http://localhost:8080/callback as an authorized redirect URI",
+  "settings.oauth_client_id": "OAuth Client ID",
+  "settings.oauth_client_secret": "OAuth Client Secret",
+  "settings.oauth_redirect_uri": "Redirect URI"
 }

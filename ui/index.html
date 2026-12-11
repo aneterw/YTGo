@@ -543,12 +543,13 @@
             <button class="btn btn-secondary" id="syncAllSubBtn" data-i18n="subscriptions.sync_all">全部同步</button>
           </div>
         </div>
-        <h3 class="sub-cat-title">官方訂閱（YouTube 帳號）</h3>
-        <div class="sub-grid" id="biliSubList"></div>
-        <div class="empty-state" id="biliSubEmpty" style="display:none;">
-          <h3>YouTube 帳號未登入，或無官方訂閱</h3>
+        <h3 class="sub-cat-title" data-i18n="subscriptions.official_title">官方訂閱（YouTube 帳號）</h3>
+        <div class="sub-grid" id="ytSubList"></div>
+        <div class="empty-state" id="ytSubEmpty" style="display:none;">
+          <h3 data-i18n="subscriptions.official_empty">YouTube 帳號未登入，或無官方訂閱</h3>
+          <p data-i18n="subscriptions.official_hint">在「設定」完成 OAuth 登入後，官方訂閱會顯示在這裡</p>
         </div>
-        <h3 class="sub-cat-title">APP 訂閱（本機新增）</h3>
+        <h3 class="sub-cat-title" data-i18n="subscriptions.local_title">APP 訂閱（本機新增）</h3>
         <div class="sub-grid" id="subList"></div>
         <div class="empty-state" id="subEmpty" style="display:none;">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
@@ -636,12 +637,38 @@
             </div>
             <div class="setting-row">
               <div class="setting-label">
-                <span class="setting-label-title" data-i18n="settings.oauth_login">OAuth 2.0 登入</span>
-                <span class="setting-label-desc">登入後可存取訂閱、私人影片、年齡限制內容</span>
+                <span class="setting-label-title" data-i18n="settings.oauth">OAuth 2.0 登入</span>
+                <span class="setting-label-desc" data-i18n="settings.oauth_hint">在 Google Cloud Console 建立 OAuth 用戶端，並將 http://localhost:8080/callback 加入「已授權的重新導向 URI」</span>
               </div>
               <div class="setting-control">
                 <button class="btn btn-primary" id="oauthLoginBtn" data-i18n="settings.oauth_login">OAuth 登入</button>
                 <span id="oauthStatus" style="color:var(--fg-muted);font-size:12px;"></span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.oauth_client_id">OAuth Client ID</span>
+                <span class="setting-label-desc">Google Cloud Console → API 與服務 → 憑證</span>
+              </div>
+              <div class="setting-control">
+                <input type="text" class="setting-input" id="oauthClientId" placeholder="xxx.apps.googleusercontent.com">
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.oauth_client_secret">OAuth Client Secret</span>
+              </div>
+              <div class="setting-control">
+                <input type="password" class="setting-input" id="oauthClientSecret" placeholder="GOCSPX-...">
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.oauth_redirect_uri">重新導向 URI</span>
+                <span class="setting-label-desc">需與 Google Cloud Console 登錄的重新導向 URI 完全一致</span>
+              </div>
+              <div class="setting-control">
+                <input type="text" class="setting-input" id="oauthRedirectUri" value="http://localhost:8080/callback">
               </div>
             </div>
             <div class="setting-row">
@@ -713,15 +740,6 @@
                   <option value="hev1" data-i18n="codec.hev1">HEVC</option>
                   <option value="avc" data-i18n="codec.avc">AVC (H.264)</option>
                 </select>
-              </div>
-            </div>
-            <div class="setting-row">
-              <div class="setting-label">
-                <span class="setting-label-title" data-i18n="settings.allow_akam">允許 Akamai CDN</span>
-                <span class="setting-label-desc">某些影片僅在 Akamai CDN 可用，啟用後可能改善可用性</span>
-              </div>
-              <div class="setting-control">
-                <label><input type="checkbox" class="setting-checkbox" id="allowAkam"> 啟用</label>
               </div>
             </div>
             <div class="setting-row">

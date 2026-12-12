@@ -196,5 +196,6 @@
   "settings.deepl_desc": "免费额度 50 万字符/月，需自备 DeepL 凭证 (BYOK)。不填不影响基本翻译。",
   "settings.deepl_key": "API Key",
   "settings.deepl_endpoint": "端点",
-  "settings.deepl_endpoint_desc": "免费版预设 api-free.deepl.com，付费版用 api.deepl.com"
+  "settings.deepl_endpoint_desc": "免费版预设 api-free.deepl.com，付费版用 api.deepl.com",
+  "playback_mode.shaka": "Shaka Player (Web)"
 }

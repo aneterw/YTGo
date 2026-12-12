@@ -30,6 +30,7 @@ type PlaybackMode int
 const (
 	PlaybackInternal PlaybackMode = iota
 	PlaybackExternalMPV
+	PlaybackShaka
 )
 
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -247,6 +248,8 @@ func parsePlaybackMode(s string) PlaybackMode {
 	switch s {
 	case "mpv", "vlc":
 		return PlaybackExternalMPV
+	case "shaka":
+		return PlaybackShaka
 	default:
 		return PlaybackInternal
 	}
@@ -353,6 +356,7 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 			p.externalIdle = true
 		}
 	}
+	// For Shaka mode, we don't launch mpv - the frontend handles playback via Shaka Player
 
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -432,9 +436,12 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 			lastErr = err
 			continue
 		}
-		if err := p.playCurrentStream(ctx); err != nil {
-			lastErr = err
-			continue
+		// For Shaka mode, we don't play the stream here - the frontend handles playback
+		if mode != PlaybackShaka {
+			if err := p.playCurrentStream(ctx); err != nil {
+				lastErr = err
+				continue
+			}
 		}
 		if mode == PlaybackInternal {
 			p.embedFollowMu.Lock()
@@ -2035,9 +2042,42 @@ func (p *PlayerService) GetVideoInfo(ctx context.Context, videoID string) (*yt.V
 	return yt.GetVideoInfo(ctx, videoID, nil)
 }
 
-func (p *PlayerService) GetPlayURL(ctx context.Context, videoID string, cid int64) (*yt.VideoInfo, error) {
+func (p *PlayerService) GetPlayURL(ctx context.Context, videoID string, cid int64) (interface{}, error) {
 	cfg, _ := config.Load()
-	return yt.GetVideoInfo(ctx, videoID, configCookies(cfg))
+	info, err := yt.GetVideoInfo(ctx, videoID, configCookies(cfg))
+	if err != nil {
+		return nil, err
+	}
+	
+	// Select the best stream for Shaka Player
+	stream, err := yt.SelectStream(info, cfg.PreferQuality, cfg.PreferCodec)
+	if err != nil {
+		return info, nil // Return info even if stream selection fails
+	}
+	
+	// Create a wrapper with stream URLs for Shaka Player
+	type PlayURLResponse struct {
+		*yt.VideoInfo
+		VideoURL   string `json:"video_url"`
+		AudioURL   string `json:"audio_url"`
+		SubtitleURL string `json:"subtitle_url"`
+	}
+	
+	resp := &PlayURLResponse{
+		VideoInfo:  info,
+		VideoURL:   stream.VideoURL,
+		AudioURL:   stream.AudioURL,
+		SubtitleURL: "",
+	}
+	
+	// Add subtitle URL if available
+	if p.subCur != "" {
+		if path, ok := p.subFiles[p.subCur]; ok {
+			resp.SubtitleURL = path
+		}
+	}
+	
+	return resp, nil
 }
 
 func (p *PlayerService) SelectStream(ctx context.Context, data *yt.VideoInfo) (*yt.SelectedStream, error) {

@@ -1,0 +1,54 @@
+<div class="player-video" id="playerVideo"></div>
+      <footer class="player-bottom" id="playerBottom">
+        <div class="player-progress" id="playerProgress">
+          <div class="player-progress-fill" id="playerProgressFill"></div>
+        </div>
+        <div class="player-time" id="playerTimeDisplay">00:00 / 00:00</div>
+        <div class="player-bottom-controls">
+          <div class="player-left-controls">
+            <div class="player-control-group">
+              <button class="player-btn" id="playerRewindBtn" aria-label="倒退 10 秒"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg></button>
+              <button class="player-btn" id="playerPlayPauseBtn" aria-label="播放/暫停">
+                <svg class="play-icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                <svg class="pause-icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+              </button>
+              <button class="player-btn" id="playerForwardBtn" aria-label="快轉 10 秒"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg></button>
+            </div>
+            <div class="player-control-group">
+              <div class="quality-menu" id="qualityMenu">
+                <button class="quality-btn" id="qualityBtn" aria-label="畫質">
+                  <span id="qualityText">Auto</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div class="quality-dropdown" id="qualityDropdown"></div>
+              </div>
+             </div>
+           </div>
+            <div class="player-right-controls">
+             <div class="player-volume" id="playerVolume">
+               <button class="player-btn" id="playerMuteBtn" aria-label="靜音">
+                 <svg class="volume-high" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                 <svg class="volume-low" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                 <svg class="volume-muted" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+               </button>
+               <input type="range" class="volume-slider" id="playerVolumeSlider" min="0" max="100" step="1" value="100">
+             </div>
+             <div class="player-delay" id="playerDelay" title="音訊延遲（拖動或 ←/→ 方向鍵，前後 10 秒、100ms 一格）">
+               <span class="delay-value" id="audioDelayValue">A 0.0s</span>
+               <input type="range" class="delay-slider" id="audioDelaySlider" min="-10" max="10" step="0.1" value="0" aria-label="音訊延遲">
+             </div>
+             <div class="player-control-group">
+                <button class="player-btn subtitle-toggle" id="subtitleToggleBtn" aria-label="字幕開關" title="字幕開關">
+                  <svg class="sub-on" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 6h20M2 10h20M2 14h20M2 18h20"/></svg>
+                  <svg class="sub-off" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 6h20M2 10h20M2 14h20M2 18h20"/><line x1="6" y1="4" x2="22" y2="20"/></svg>
+                </button>
+             </div>
+             <div class="player-control-group">
+               <button class="player-btn" id="playerSpeedBtn" aria-label="倍速">
+                 <span id="speedText">1.0x</span>
+               </button>
+             </div>
+           </div>
+          </div>
+        </div>
+      </footer>

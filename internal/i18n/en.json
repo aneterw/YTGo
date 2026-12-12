@@ -196,5 +196,6 @@
   "settings.deepl_desc": "Free tier: 500K chars/month, requires DeepL credentials (BYOK). Optional — basic translation works without it.",
   "settings.deepl_key": "API Key",
   "settings.deepl_endpoint": "Endpoint",
-  "settings.deepl_endpoint_desc": "Free tier uses api-free.deepl.com, Pro uses api.deepl.com"
+  "settings.deepl_endpoint_desc": "Free tier uses api-free.deepl.com, Pro uses api.deepl.com",
+  "playback_mode.shaka": "Shaka Player (Web)"
 }

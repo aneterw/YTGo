@@ -663,6 +663,7 @@
               <div class="setting-control">
                 <select class="setting-select" id="playbackMode">
                   <option value="internal" data-i18n="playback_mode.internal">內建播放器</option>
+                  <option value="shaka" data-i18n="playback_mode.shaka">Shaka Player</option>
                   <option value="mpv" data-i18n="playback_mode.mpv">外部 mpv</option>
                 </select>
               </div>
@@ -1192,7 +1193,9 @@
           </button>
         </div>
       </header>
-      <div class="player-video" id="playerVideo"></div>
+      <div class="player-video" id="playerVideo">
+        <video id="shakaVideo" autoplay playsinline webkit-playsinline></video>
+      </div>
       <footer class="player-bottom" id="playerBottom">
         <div class="player-progress" id="playerProgress">
           <div class="player-progress-fill" id="playerProgressFill"></div>

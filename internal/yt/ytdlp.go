@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ytgo/internal/xproc"
 )
 
 // In-memory cache of extracted video info, keyed by video ID. Replaying the
@@ -166,6 +168,7 @@ func getVideoInfo(ctx context.Context, videoID string, cookies map[string]string
 	}
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -236,7 +239,9 @@ func GetStreamURLs(ctx context.Context, videoID string, cookies map[string]strin
 	}
 	args = append(args, videoID)
 
-	out, err := exec.CommandContext(ctx, "yt-dlp", args...).Output()
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	xproc.Hide(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			return StreamURLs{}, fmt.Errorf("yt-dlp -g 失敗: %s", strings.TrimSpace(string(ee.Stderr)))
@@ -597,6 +602,7 @@ func DownloadSubtitleFile(ctx context.Context, videoID, lang string, auto bool, 
 	args = append(args, videoID)
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	xproc.Hide(cmd)
 	out, runErr := cmd.CombinedOutput()
 	// Only trust the "newest" file when yt-dlp actually succeeded; on failure a
 	// stale file from another language would otherwise be returned as if this
@@ -662,6 +668,7 @@ func DownloadSubtitleSelection(ctx context.Context, videoID string, manualLangs,
 		}
 		args = append(args, videoID)
 		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+		xproc.Hide(cmd)
 		if err := cmd.Run(); err != nil {
 			log.Printf("[Subtitles] yt-dlp %s failed for %s: %v", writeFlag, videoID, err)
 		}
@@ -767,6 +774,7 @@ func SubtitleStats() (int, int64) {
 
 func GetSubtitle(ctx context.Context, subURL string) (string, error) {
 	cmd := exec.CommandContext(ctx, "yt-dlp", "--skip-download", "--write-sub", "--sub-format", "vtt", "--convert-subs", "vtt", "-o", "-", subURL)
+	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		// 嘗試直接下載字幕 URL
@@ -777,6 +785,7 @@ func GetSubtitle(ctx context.Context, subURL string) (string, error) {
 
 func downloadSubtitleDirect(ctx context.Context, url string) (string, error) {
 	cmd := exec.CommandContext(ctx, "curl", "-sL", "--max-time", "10", url)
+	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -797,7 +806,9 @@ func writeCookiesToTemp(cookies map[string]string) string {
 }
 
 func removeTempFile(path string) {
-	_ = exec.Command("cmd", "/c", "del", path).Run()
+	cmd := exec.Command("cmd", "/c", "del", path)
+	xproc.Hide(cmd)
+	_ = cmd.Run()
 }
 
 func IsYTDLPAvailable() bool {
@@ -807,6 +818,7 @@ func IsYTDLPAvailable() bool {
 
 func GetYTDLPVersion() string {
 	cmd := exec.Command("yt-dlp", "--version")
+	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return "unknown"

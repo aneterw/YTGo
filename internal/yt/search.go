@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/go-resty/resty/v2"
+
+	"ytgo/internal/xproc"
 )
 
 type rawSearchItem struct {
@@ -173,6 +175,7 @@ func YTDLPSearch(ctx context.Context, keyword string, count int) ([]VideoResult,
 		args = append(args, "--cache-dir", cacheDir)
 	}
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok && strings.TrimSpace(string(ee.Stderr)) != "" {
@@ -371,6 +374,7 @@ func YTDLPChannel(ctx context.Context, channelID string, count int) ([]VideoResu
 		args = append(args, "--cache-dir", cacheDir)
 	}
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok && strings.TrimSpace(string(ee.Stderr)) != "" {

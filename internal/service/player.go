@@ -22,6 +22,7 @@ import (
 	"ytgo/internal/storage"
 	"ytgo/internal/translate"
 	"ytgo/internal/yt"
+	"ytgo/internal/xproc"
 )
 
 type PlaybackMode int
@@ -910,6 +911,7 @@ func (p *PlayerService) openExternalIdle() error {
 	}
 
 	cmd := exec.Command(playerPath, args...)
+	xproc.Hide(cmd)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -985,6 +987,7 @@ func (p *PlayerService) playExternal(playerName string, stream yt.SelectedStream
 	}
 
 	cmd := exec.Command(playerPath, args...)
+	xproc.Hide(cmd)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	p.externalCmd = cmd

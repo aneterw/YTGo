@@ -1855,8 +1855,40 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Settings
   bindEvent('settingsBtn', 'click', () => switchTab('settings'));
-  bindEvent('saveSettingsBtn', 'click', saveSettings);
-  bindEvent('resetSettingsBtn', 'click', resetSettings);
+  // 重置 / 儲存按鈕放在每個設定分類右上角，點擊行為仍為全域（收集所有欄位後存取）。
+  document.querySelectorAll('[data-save-section]').forEach(b => {
+    b.addEventListener('click', saveSettings);
+  });
+  document.querySelectorAll('[data-reset-section]').forEach(b => {
+    b.addEventListener('click', resetSettings);
+  });
+
+  // Settings two-pane layout: left nav switches which panel is shown.
+  const settingsNav = document.querySelector('.settings-nav');
+  function showSettingsPanel(name) {
+    const items = settingsNav ? settingsNav.querySelectorAll('.settings-nav-item') : [];
+    const panels = document.querySelectorAll('.settings-section[data-panel]');
+    items.forEach(it => {
+      const on = it.dataset.panel === name;
+      it.classList.toggle('active', on);
+      it.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    panels.forEach(p => p.classList.toggle('active', p.dataset.panel === name));
+    try { localStorage.setItem('ytgo_settings_panel', name); } catch (e) {}
+  }
+  if (settingsNav) {
+    settingsNav.querySelectorAll('.settings-nav-item').forEach(it => {
+      it.addEventListener('click', () => showSettingsPanel(it.dataset.panel));
+    });
+    let initial = 'player';
+    try { initial = localStorage.getItem('ytgo_settings_panel') || 'player'; } catch (e) {}
+    const hasInitial = Array.from(settingsNav.querySelectorAll('.settings-nav-item'))
+      .some(it => it.dataset.panel === initial);
+    if (!hasInitial) initial = 'player';
+    showSettingsPanel(initial);
+  }
+
+
   bindEvent('validatePathsBtn', 'click', validatePaths);
   bindEvent('testMsTranslatorBtn', 'click', async () => {
     const key = document.getElementById('msTranslatorKey').value.trim();

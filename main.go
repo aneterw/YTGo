@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"embed"
+	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -25,6 +28,16 @@ var frontend embed.FS
 var buildID = "2026-12-10e"
 
 func main() {
+	// app.log: keep a file copy of log output so post-mortem diagnosis is
+	// possible even with the windowsgui subsystem (no console window).
+	if dir, err := os.UserConfigDir(); err == nil {
+		logDir := filepath.Join(dir, "YTGo", "logs")
+		_ = os.MkdirAll(logDir, 0755)
+		if f, err := os.OpenFile(filepath.Join(logDir, "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+			log.SetOutput(io.MultiWriter(f, os.Stderr))
+		}
+	}
+
 	log.Printf("YTGo starting, build=%s, %s %s @ %s", buildID, runtime.GOOS, runtime.Version(), time.Now().Format(time.RFC3339))
 	service.BuildID = buildID
 

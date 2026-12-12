@@ -308,22 +308,34 @@
     .verify-account-btn svg { width: 18px; height: 18px; }
 
     /* Settings */
-    .settings-container { max-width: 800px; margin: 0 auto; }
+    .settings-container { max-width: 1200px; margin: 0 auto; }
     .settings-section { background: var(--glass-bg); border: 1px solid var(--glass-border); border-radius: 16px; padding: 24px; margin-bottom: 20px; }
-    .settings-section-title { font-size: 16px; font-weight: 800; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px; }
-    .settings-section-title svg { width: 20px; height: 20px; color: var(--accent); }
-    .setting-row { display: flex; align-items: center; justify-content: space-between; padding: 16px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; gap: 12px; }
+    .settings-section-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 4px; }
+    .settings-section-title { font-size: 18px; font-weight: 800; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px; }
+    .settings-section-title svg { width: 22px; height: 22px; color: var(--accent); }
+    .settings-section-actions { display: flex; gap: 10px; flex-shrink: 0; }
+    .settings-section-actions .btn { padding: 9px 18px; font-size: 13.5px; border-radius: 8px; }
+.settings-layout { display: flex; gap: 28px; align-items: stretch; }
+.settings-nav { width: 250px; flex-shrink: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--glass-bg); padding: 16px; position: sticky; top: 96px; overflow-y: auto; }
+.settings-nav h4 { font-size: 17px; font-weight: 800; color: var(--fg-primary); margin: 4px 8px 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.settings-nav-item { display: block; width: 100%; text-align: left; padding: 11px 14px; border: none; border-radius: 9px; background: transparent; color: var(--fg-secondary); font-size: 15px; font-weight: 600; cursor: pointer; transition: background .15s, color .15s; }
+.settings-nav-item:hover { background: var(--bg-tertiary); color: var(--fg-primary); }
+.settings-nav-item.active { background: var(--glass-bg); color: var(--accent); box-shadow: 0 1px 6px rgba(0,0,0,.15); }
+.settings-panels { flex: 1; min-width: 0; overflow-y: auto; }
+.settings-section[data-panel] { display: none; }
+.settings-section[data-panel].active { display: block; }
+
+    .setting-row { display: flex; align-items: center; justify-content: space-between; padding: 18px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; gap: 14px; }
     .setting-row:last-child { border-bottom: none; }
-    .setting-label { display: flex; flex-direction: column; gap: 4px; }
-    .setting-label-title { font-size: 14px; font-weight: 600; }
-    .setting-label-desc { font-size: 12px; color: var(--fg-muted); }
+    .setting-label { display: flex; flex-direction: column; gap: 5px; }
+    .setting-label-title { font-size: 16px; font-weight: 600; }
+    .setting-label-desc { font-size: 13px; color: var(--fg-muted); }
     .setting-control { display: flex; align-items: center; gap: 12px; }
-    .setting-input { padding: 10px 14px; font-size: 13px; background: var(--input-bg); border: 1px solid var(--input-border); border-radius: 8px; color: var(--fg-primary); min-width: 280px; outline: none; transition: border-color 0.15s; }
+    .setting-input { padding: 11px 16px; font-size: 14px; background: var(--input-bg); border: 1px solid var(--input-border); border-radius: 8px; color: var(--fg-primary); min-width: 320px; outline: none; transition: border-color 0.15s; }
     .setting-input:focus { border-color: var(--input-focus); }
-    .setting-select { padding: 10px 14px; font-size: 13px; background: var(--input-bg); border: 1px solid var(--input-border); border-radius: 8px; color: var(--fg-primary); outline: none; cursor: pointer; min-width: 180px; }
+    .setting-select { padding: 11px 16px; font-size: 14px; background: var(--input-bg); border: 1px solid var(--input-border); border-radius: 8px; color: var(--fg-primary); outline: none; cursor: pointer; min-width: 200px; }
     .setting-checkbox { width: 20px; height: 20px; accent-color: var(--accent); cursor: pointer; }
     .setting-range { width: 200px; accent-color: var(--accent); }
-    .settings-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); }
     .btn { display: inline-flex; align-items=center; justify-content=center; gap: 8px; padding: 12px 24px; font-size: 14px; font-weight: 600; border-radius: 10px; cursor: pointer; transition: all 0.15s; border: none; }
     .btn-primary { background: var(--accent); color: #000; }
     .btn-primary:hover { opacity: 0.9; }
@@ -625,8 +637,24 @@
       <!-- Settings Section -->
       <section class="section" id="settingsSection" role="tabpanel">
         <div class="settings-container">
-          <div class="settings-section">
-            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg> <span data-i18n="settings.player">播放器設定</span></h3>
+          <div class="settings-layout">
+            <nav class="settings-nav" role="tablist" aria-label="設定分類">
+              <h4 data-i18n="settings.title">設定</h4>
+              <button class="settings-nav-item active" type="button" data-panel="player" data-i18n="settings.player">播放器設定</button>
+              <button class="settings-nav-item" type="button" data-panel="account" data-i18n="settings.account">帳號設定</button>
+              <button class="settings-nav-item" type="button" data-panel="playback" data-i18n="settings.playback">播放設定</button>
+              <button class="settings-nav-item" type="button" data-panel="ai_summary" data-i18n="settings.ai_summary">AI 影片摘要</button>
+              <button class="settings-nav-item" type="button" data-panel="subtitle" data-i18n="settings.subtitle">字幕設定</button>
+              <button class="settings-nav-item" type="button" data-panel="translation">翻譯備援服務</button>
+              <button class="settings-nav-item" type="button" data-panel="appearance" data-i18n="settings.appearance">外觀設定</button>
+              <button class="settings-nav-item" type="button" data-panel="about">關於 YTGo</button>
+            </nav>
+            <div class="settings-panels">
+          <div class="settings-section" data-panel="player">
+            <div class="settings-section-head">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg> <span data-i18n="settings.player">播放器設定</span></h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="settings.playback_mode">播放模式</span>
@@ -688,8 +716,11 @@
             </div>
           </div>
 
-          <div class="settings-section">
-            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg> <span data-i18n="settings.account">帳號設定</span></h3>
+          <div class="settings-section" data-panel="account">
+            <div class="settings-section-head">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg> <span data-i18n="settings.account">帳號設定</span></h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="settings.api_key">YouTube Data API Key</span>
@@ -776,8 +807,11 @@
             </div>
           </div>
 
-          <div class="settings-section">
-            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> <span data-i18n="settings.playback">播放設定</span></h3>
+          <div class="settings-section" data-panel="playback">
+            <div class="settings-section-head">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> <span data-i18n="settings.playback">播放設定</span></h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="settings.prefer_quality">偏好畫質</span>
@@ -828,8 +862,11 @@
           </div>
 
           
-          <div class="settings-section">
-            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.3C6.2 13.5 5 11.4 5 9a7 7 0 0 1 7-7z"/><path d="M9 21h6"/></svg> <span data-i18n="settings.ai_summary">AI 影片摘要</span></h3><div class="setting-row">
+          <div class="settings-section" data-panel="ai_summary">
+            <div class="settings-section-head">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.3C6.2 13.5 5 11.4 5 9a7 7 0 0 1 7-7z"/><path d="M9 21h6"/></svg> <span data-i18n="settings.ai_summary">AI 影片摘要</span></h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div><div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="settings.llm_title">LLM 影片摘要</span>
                 <span class="setting-label-desc" data-i18n="settings.llm_hint">填寫 OpenAI 相容 API 後，影片卡片的「AI 摘要」即可產生內容總結</span>
@@ -941,8 +978,11 @@
             </div>
           </div>
 
-<div class="settings-section">
-            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v10H4z"/><path d="M8 19h8"/></svg> <span data-i18n="settings.subtitle">字幕設定</span></h3>
+<div class="settings-section" data-panel="subtitle">
+            <div class="settings-section-head">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v10H4z"/><path d="M8 19h8"/></svg> <span data-i18n="settings.subtitle">字幕設定</span></h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title">雙字幕</span>
@@ -988,9 +1028,13 @@
                 </select>
               </div>
             </div>
-            
-            <div class="settings-section">
+          </div>
+
+          <div class="settings-section" data-panel="translation">
+            <div class="settings-section-head">
               <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96L12 12.01l8.73-5.05"/><path d="M12 22.08V12"/></svg> 翻譯備援服務</h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div>
               <div class="setting-row">
                 <div class="setting-label">
                   <span class="setting-label-title">Microsoft Translator (官方 API)</span>
@@ -1067,8 +1111,11 @@
               </div>
             </div>
 
-          <div class="settings-section">
-            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> <span data-i18n="settings.appearance">外觀設定</span></h3>
+          <div class="settings-section" data-panel="appearance">
+            <div class="settings-section-head">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> <span data-i18n="settings.appearance">外觀設定</span></h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="settings.theme">主題</span>
@@ -1095,8 +1142,11 @@
             </div>
           </div>
 
-          <div class="settings-section">
-            <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> 關於 YTGo</h3>
+          <div class="settings-section" data-panel="about">
+            <div class="settings-section-head">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> 關於 YTGo</h3>
+              <div class="settings-section-actions"><button class="btn btn-secondary" type="button" data-reset-section data-i18n="settings.reset" type="button">重置設定</button><button class="btn btn-primary" data-save-section data-i18n="settings.save" type="button">儲存設定</button></div>
+            </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.version">版本</span>
@@ -1119,10 +1169,7 @@
               </div>
             </div>
           </div>
-
-          <div class="settings-actions">
-            <button class="btn btn-secondary" id="resetSettingsBtn" data-i18n="settings.reset">重置設定</button>
-            <button class="btn btn-primary" id="saveSettingsBtn" data-i18n="settings.save">儲存設定</button>
+            </div>
           </div>
         </div>
       </section>

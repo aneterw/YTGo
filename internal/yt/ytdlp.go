@@ -298,6 +298,9 @@ func SelectStream(info *VideoInfo, preferQuality int, preferCodec string) (*Sele
 
 	sortFormats(videoFormats, preferQuality, preferCodec)
 	sortAudioFormats(audioFormats)
+	// Source-language tracks first (winner leading) so the chosen audio and
+	// its backup rotation both stay in the video's own language.
+	audioFormats = PromoteSourceAudio(audioFormats, info.Language)
 
 	bestVideo := videoFormats[0]
 	var bestAudio Format
@@ -332,6 +335,119 @@ func SelectStream(info *VideoInfo, preferQuality int, preferCodec string) (*Sele
 		IsDASH:          bestVideo.IsDASH,
 		Subtitles:       subtitles,
 	}, nil
+}
+
+// pickSourceAudio chooses the audio track for a video whose source language is
+// sourceLang (the top-level "language" field from yt-dlp, e.g. "ja").
+//
+// YouTube multi-audio videos expose both the auto-dubbed track (e.g.
+// "English (US) …" / "dubbed-auto") and the source track ("Japanese
+// original …"), and the highest-bandwidth track is often the dub — so quality
+// order alone picks the wrong language (DSvRpiV_m7w: en-US 106.8 kbps beat
+// ja 105.9 kbps). Selection order:
+//
+//  1. formats whose Language matches sourceLang (case-insensitive exact, then
+//     prefix so "ja" matches "ja-JP" and "en" matches "en-US")
+//  2. among the matches, the one whose format_note contains "original"
+//     (YouTube's "(default)" marker is unreliable — it sits on the English
+//     dub for some itags, so it is never used)
+//  3. otherwise the codec/quality-sorted first entry (unchanged legacy
+//     behaviour, also the path for single-audio videos where every track
+//     shares one language)
+//
+// When sourceLang is empty (e.g. live streams) step 1 is skipped but step 2
+// still applies, so an untagged-language multi-audio video still gets its
+// original track. Formats arrive already sorted by sortAudioFormats.
+func pickSourceAudio(formats []Format, sourceLang string) Format {
+	return formats[pickSourceAudioIdx(formats, sourceLang)]
+}
+
+// pickSourceAudioIdx is pickSourceAudio returning the index into formats.
+func pickSourceAudioIdx(formats []Format, sourceLang string) int {
+	cand := matchAudioLangIdx(formats, sourceLang)
+	if len(cand) == 0 {
+		for i := range formats {
+			cand = append(cand, i)
+		}
+	}
+	for _, i := range cand {
+		if strings.Contains(strings.ToLower(formats[i].FormatNote), "original") {
+			return i
+		}
+	}
+	return cand[0]
+}
+
+// PromoteSourceAudio returns formats reordered so every source-language track
+// precedes every other-language track, with the pickSourceAudio winner first
+// among them. Callers that consume formats[0] — buildStreamList's topAudio,
+// the audioCandidates probe order, AudioBackup — therefore start at the
+// source-language track and, if that track's URL fails its probe, fall back
+// one by one through the remaining source-language tracks before ever
+// reaching an auto-dub (ja1 → ja2 → … → en). When sourceLang is empty or no
+// track matches it, only the legacy single winner (first "original"-noted
+// track, else formats[0]) moves to the front. Safe no-op when fewer than two
+// formats exist.
+func PromoteSourceAudio(formats []Format, sourceLang string) []Format {
+	if len(formats) < 2 {
+		return formats
+	}
+	cand := matchAudioLangIdx(formats, sourceLang)
+	if len(cand) == 0 {
+		pick := pickSourceAudioIdx(formats, sourceLang)
+		if pick == 0 {
+			return formats
+		}
+		out := make([]Format, 0, len(formats))
+		out = append(out, formats[pick])
+		out = append(out, formats[:pick]...)
+		out = append(out, formats[pick+1:]...)
+		return out
+	}
+	pick := pickSourceAudioIdx(formats, sourceLang)
+	inCand := make([]bool, len(formats))
+	for _, i := range cand {
+		inCand[i] = true
+	}
+	out := make([]Format, 0, len(formats))
+	out = append(out, formats[pick])
+	for _, i := range cand {
+		if i != pick {
+			out = append(out, formats[i])
+		}
+	}
+	for i := range formats {
+		if i != pick && !inCand[i] {
+			out = append(out, formats[i])
+		}
+	}
+	return out
+}
+
+// matchAudioLangIdx returns the indices of formats whose Language matches lang:
+// exact case-insensitive matches win; if none, prefix matches on either side
+// (so "ja" matches "ja-JP" and "en" matches "en-US"). Input order is preserved.
+func matchAudioLangIdx(formats []Format, lang string) []int {
+	if lang == "" {
+		return nil
+	}
+	var exact, prefix []int
+	for i, f := range formats {
+		if f.Language == "" {
+			continue
+		}
+		if strings.EqualFold(f.Language, lang) {
+			exact = append(exact, i)
+			continue
+		}
+		if strings.HasPrefix(f.Language, lang) || strings.HasPrefix(lang, f.Language) {
+			prefix = append(prefix, i)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	return prefix
 }
 
 func sortFormats(formats []Format, preferQuality int, preferCodec string) {

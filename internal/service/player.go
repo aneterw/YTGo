@@ -515,11 +515,17 @@ func (p *PlayerService) buildStreamList(info *yt.VideoInfo, cfg *config.Config) 
 	internal := p.playbackMode == PlaybackInternal
 	sortFormats(videoFormats, cfg.PreferQuality, cfg.PreferCodec)
 	sortAudioFormats(audioFormats)
+	// Multi-audio videos (e.g. Japanese news with an English auto-dub) sort
+	// the dub first by bandwidth; promote the source-language track so
+	// topAudio, audioCandidates and AudioBackup all start at the right one.
+	audioFormats = yt.PromoteSourceAudio(audioFormats, info.Language)
 	p.audioCandidates = audioFormats
 
 	var topAudio yt.Format
 	if len(audioFormats) > 0 {
 		topAudio = audioFormats[0]
+		log.Printf("[player] audio pick: id=%s lang=%q note=%q (sourceLang=%q)",
+			topAudio.FormatID, topAudio.Language, topAudio.FormatNote, info.Language)
 	}
 
 	// One entry per distinct video quality tier (dedup by resolution + codec).
@@ -724,9 +730,22 @@ func fastProbe(ctx context.Context, urlStr string) bool {
 func findProbedURL(ctx context.Context, audios []yt.Format, offset int) string {
 	for idx := offset; idx < len(audios); idx++ {
 		a := audios[idx]
-		if u := a.URL; u != "" && fastProbe(ctx, u) {
-			return u
+		if a.URL == "" {
+			log.Printf("[player] audio probe: candidate %d/%d lang=%q note=%q skip (empty url)",
+				idx, len(audios), a.Language, a.FormatNote)
+			continue
 		}
+		if fastProbe(ctx, a.URL) {
+			log.Printf("[player] audio probe: candidate %d/%d lang=%q note=%q ok",
+				idx, len(audios), a.Language, a.FormatNote)
+			return a.URL
+		}
+		log.Printf("[player] audio probe: candidate %d/%d lang=%q note=%q FAIL",
+			idx, len(audios), a.Language, a.FormatNote)
+	}
+	if len(audios) > 0 {
+		log.Printf("[player] audio probe: no working candidate (offset=%d total=%d)",
+			offset, len(audios))
 	}
 	return ""
 }

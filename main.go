@@ -20,7 +20,9 @@ import (
 //go:embed internal/i18n/*.json
 var frontend embed.FS
 
-const buildID = "2026-12-10e"
+// var (not const) so build.ps1's -ldflags "-X main.buildID=..." can stamp
+// the release version; -X only overrides package-level string variables.
+var buildID = "2026-12-10e"
 
 func main() {
 	log.Printf("YTGo starting, build=%s, %s %s @ %s", buildID, runtime.GOOS, runtime.Version(), time.Now().Format(time.RFC3339))

@@ -239,6 +239,14 @@ func videoResultFromYTDLP(m map[string]any) VideoResult {
 			dur = FormatDuration(secs)
 		}
 	}
+	// yt-dlp uses upload_date "YYYYMMDD" or timestamp (unix seconds)
+	var pubAt time.Time
+	if ts := asFloat(m["timestamp"]); ts > 0 {
+		pubAt = time.Unix(int64(ts), 0).UTC()
+	} else if d := asString(m["upload_date"]); len(d) == 8 {
+		pubAt, _ = time.Parse("20060102", d)
+	}
+
 	return VideoResult{
 		VideoID:     asString(m["id"]),
 		Title:       asString(m["title"]),
@@ -248,6 +256,7 @@ func videoResultFromYTDLP(m map[string]any) VideoResult {
 		Duration:    dur,
 		ViewCount:   int(asInt(m["view_count"])),
 		LikeCount:   int(asInt(m["like_count"])),
+		PublishedAt: pubAt,
 		Description: asString(m["description"]),
 	}
 }
@@ -470,24 +479,26 @@ func toVideoResults(raws []rawSearchItem) []VideoResult {
 }
 
 // VideoMeta carries fields the search.list endpoint omits (duration, view and
-// like counts), fetched via a single videos.list call per ≤50 IDs (1 unit).
+// like counts, publish date), fetched via a single videos.list call per ≤50 IDs (1 unit).
 type VideoMeta struct {
 	Duration  string // display form, e.g. "4:56"
 	ViewCount int64
 	LikeCount int64
+	PublishedAt time.Time
 }
 
 type rawVideosResponse struct {
 	Items []struct {
-		Id             struct {
-			VideoID string `json:"videoId"`
-		} `json:"id"`
+		Id string `json:"id"`
+		Snippet struct {
+			PublishedAt string `json:"publishedAt"`
+		} `json:"snippet"`
 		ContentDetails struct {
 			Duration string `json:"duration"`
 		} `json:"contentDetails"`
 		Statistics struct {
-			ViewCount int64 `json:"viewCount"`
-			LikeCount int64 `json:"likeCount"`
+			ViewCount string `json:"viewCount"`
+			LikeCount string `json:"likeCount"`
 		} `json:"statistics"`
 	} `json:"items"`
 }
@@ -509,7 +520,7 @@ func GetVideoMetas(ctx context.Context, videoIDs []string, apiKey string) map[st
 		chunk := videoIDs[start:end]
 		u, _ := url.Parse("https://www.googleapis.com/youtube/v3/videos")
 		q := u.Query()
-		q.Set("part", "contentDetails,statistics")
+		q.Set("part", "snippet,contentDetails,statistics")
 		q.Set("id", strings.Join(chunk, ","))
 		q.Set("key", apiKey)
 		u.RawQuery = q.Encode()
@@ -523,18 +534,29 @@ func GetVideoMetas(ctx context.Context, videoIDs []string, apiKey string) map[st
 			break
 		}
 		for _, it := range vr.Items {
-			vid := it.Id.VideoID
+			vid := it.Id
 			if vid == "" {
 				continue
 			}
+			pubAt, _ := time.Parse(time.RFC3339, it.Snippet.PublishedAt)
 			out[vid] = VideoMeta{
-				Duration:  FormatDuration(float64(parseISODurationSeconds(it.ContentDetails.Duration))),
-				ViewCount: it.Statistics.ViewCount,
-				LikeCount: it.Statistics.LikeCount,
+				Duration:    FormatDuration(float64(parseISODurationSeconds(it.ContentDetails.Duration))),
+				ViewCount:   parseCount(it.Statistics.ViewCount),
+				LikeCount:   parseCount(it.Statistics.LikeCount),
+				PublishedAt: pubAt,
 			}
 		}
 	}
 	return out
+}
+
+// parseCount converts a YouTube Data API string count ("19537887") to int64.
+func parseCount(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
 }
 
 // parseISODurationSeconds turns "PT1H2M3S" into total seconds.

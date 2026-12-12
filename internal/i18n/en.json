@@ -182,5 +182,19 @@
   "summary.speak_unsupported": "Speech is not supported in this build",
   "summary.speak_nothing": "No summary content to read yet",
   "summary.synth": "Synthesizing neural voice…",
-  "summary.neural_unavailable": "Neural voice unavailable (network); using system speech"
+  "summary.neural_unavailable": "Neural voice unavailable (network); using system speech",
+  "settings.subtitle": "Subtitle Settings",
+  "settings.translation_fallback": "Translation Fallback Services",
+  "settings.microsoft_translator": "Microsoft Translator (Official API)",
+  "settings.microsoft_translator_desc": "Free tier: 2M chars/month, requires Azure credentials (BYOK). Optional — basic translation works without it.",
+  "settings.ms_translator_key": "API Key",
+  "settings.ms_translator_endpoint": "Endpoint",
+  "settings.ms_translator_endpoint_desc": "Text endpoint, e.g. https://api.cognitive.microsofttranslator.com/",
+  "settings.ms_translator_region": "Region",
+  "settings.ms_translator_region_desc": "e.g. southeastasia, eastasia, eastus",
+  "settings.deepl": "DeepL Free API",
+  "settings.deepl_desc": "Free tier: 500K chars/month, requires DeepL credentials (BYOK). Optional — basic translation works without it.",
+  "settings.deepl_key": "API Key",
+  "settings.deepl_endpoint": "Endpoint",
+  "settings.deepl_endpoint_desc": "Free tier uses api-free.deepl.com, Pro uses api.deepl.com"
 }

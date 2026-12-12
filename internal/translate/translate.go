@@ -1,7 +1,8 @@
 // Package translate provides subtitle translation via free web services
-// (Google, Caiyun, Youdao) with no API keys. Lines are chunked into
-// 2000-character batches joined by newlines, with a 450ms gap between
-// requests, and the workload is split across services in parallel.
+// (Google, Caiyun, Youdao) with no API keys, plus optional Microsoft Translator
+// (BYOK - Bring Your Own Key). Lines are chunked into 2000-character batches
+// joined by newlines, with a 450ms gap between requests, and the workload is
+// split across services in parallel.
 package translate
 
 import (
@@ -14,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,53 @@ const (
 	requestGap    = 450 * time.Millisecond
 	requestTimout = 30 * time.Second
 )
+
+// MicrosoftConfig holds Azure Translator credentials (BYOK).
+// If zero value, Microsoft Translator is disabled.
+type MicrosoftConfig struct {
+	Key      string
+	Endpoint string
+	Region   string
+}
+
+func (c MicrosoftConfig) IsValid() bool {
+	return c.Key != "" && c.Endpoint != "" && c.Region != ""
+}
+
+// DeepLConfig holds DeepL Translator credentials (BYOK).
+// If zero value, DeepL Translator is disabled.
+type DeepLConfig struct {
+	Key      string
+	Endpoint string // 可選，預設 api-free.deepl.com
+}
+
+func (c DeepLConfig) IsValid() bool {
+	return c.Key != ""
+}
+
+func (c DeepLConfig) GetEndpoint() string {
+	if c.Endpoint != "" {
+		return c.Endpoint
+	}
+	return "https://api-free.deepl.com/v2/translate"
+}
+
+// MicrosoftSetupGuide returns setup instructions for users who want to enable Microsoft Translator.
+const MicrosoftSetupGuide = `Microsoft Translator (官方 API) — 選用備援服務
+
+這只是免費翻譯服務失效時的最後備援，不填完全不影響基本翻譯功能。
+
+若想啟用 (需自備 Azure 憑證 BYOK)：
+1. 註冊 Azure 免費帳號：https://azure.microsoft.com/free/
+   - 免費層 F0：每月 200 萬字符，無需信用卡
+2. 建立 Translator 資源：搜尋 "Translator" → 選 F0 免費層
+3. 取得三個值：
+   - KEY 1 (金鑰)
+   - 文字端點 (如 https://api.cognitive.microsofttranslator.com/)
+   - 區域 (如 southeastasia)
+4. 在設定中填入這三個值即可啟用
+
+遇到問題請自行使用 AI 工具 (ChatGPT/Claude/Copilot) 查詢解決。`
 
 type chunk struct {
 	lines []string
@@ -98,6 +147,11 @@ func httpGet(ctx context.Context, apiURL string, headers map[string]string) ([]b
 
 // --- Google ---------------------------------------------------------------
 
+// GoogleTranslateForTest exports googleTranslate for benchmarking.
+func GoogleTranslateForTest(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+	return googleTranslate(ctx, from, to, lines)
+}
+
 func googleTranslate(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
 	out := make(map[string]string, len(lines))
 	for i, chunk := range chunkLines(lines) {
@@ -146,6 +200,11 @@ func googleTranslate(ctx context.Context, from, to string, lines []string) (map[
 }
 
 // --- Caiyun ---------------------------------------------------------------
+
+// CaiyunTranslateForTest exports caiyunTranslate for benchmarking.
+func CaiyunTranslateForTest(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+	return caiyunTranslate(ctx, from, to, lines)
+}
 
 const caiyunToken = "token:qgemv4jr1y38jyq6vhvi"
 
@@ -283,7 +342,142 @@ func caiyunTranslate(ctx context.Context, from, to string, lines []string) (map[
 	return out, nil
 }
 
+// --- Microsoft Translator (Official API, BYOK) ------------------------------
+
+// MicrosoftTranslateForTest exports microsoftTranslate for benchmarking.
+func MicrosoftTranslateForTest(ctx context.Context, from, to string, lines []string, cfg MicrosoftConfig) (map[string]string, error) {
+	return microsoftTranslate(ctx, from, to, lines, cfg)
+}
+
+func microsoftTranslate(ctx context.Context, from, to string, lines []string, cfg MicrosoftConfig) (map[string]string, error) {
+	if !cfg.IsValid() {
+		return nil, fmt.Errorf("Microsoft Translator 未設定憑證")
+	}
+
+	headers := map[string]string{
+		"Ocp-Apim-Subscription-Key": cfg.Key,
+		"Ocp-Apim-Subscription-Region": cfg.Region,
+		"Content-Type":    "application/json",
+	}
+
+	endpoint := strings.TrimSuffix(cfg.Endpoint, "/") + "/translate?api-version=3.0"
+	u, _ := url.Parse(endpoint)
+	q := u.Query()
+	q.Add("from", from)
+	q.Add("to", to)
+	u.RawQuery = q.Encode()
+
+	out := make(map[string]string, len(lines))
+	for i, chunk := range chunkLines(lines) {
+		if i > 0 {
+			select {
+			case <-time.After(requestGap):
+			case <-ctx.Done():
+				return out, ctx.Err()
+			}
+		}
+		body := []map[string]string{{"Text": strings.Join(chunk.lines, "\n")}}
+		b, _ := json.Marshal(body)
+
+		data, err := httpPost(ctx, u.String(), headers, string(b))
+		if err != nil {
+			return out, err
+		}
+		var result []map[string]interface{}
+		if err := json.Unmarshal(data, &result); err != nil {
+			return out, fmt.Errorf("Microsoft Translator 回應解析失敗: %w", err)
+		}
+		if len(result) == 0 {
+			return out, fmt.Errorf("Microsoft Translator 回應為空")
+		}
+
+		translations, ok := result[0]["translations"].([]interface{})
+		if !ok || len(translations) == 0 {
+			return out, fmt.Errorf("Microsoft Translator 回應格式異常")
+		}
+		got := strings.Split(strings.ReplaceAll(translations[0].(map[string]interface{})["text"].(string), "\r\n", "\n"), "\n")
+		if len(got) != len(chunk.lines) {
+			return out, fmt.Errorf("Microsoft Translator 行數不符: %d != %d", len(got), len(chunk.lines))
+		}
+		for j, src := range chunk.lines {
+			if t := strings.TrimSpace(got[j]); t != "" && t != src {
+				out[src] = t
+			}
+		}
+	}
+	return out, nil
+}
+
+// --- DeepL Translator (Official API, BYOK) ---------------------------------
+
+// DeepLTranslateForTest exports deepLTranslate for benchmarking.
+func DeepLTranslateForTest(ctx context.Context, from, to string, lines []string, cfg DeepLConfig) (map[string]string, error) {
+	return deepLTranslate(ctx, from, to, lines, cfg)
+}
+
+func deepLTranslate(ctx context.Context, from, to string, lines []string, cfg DeepLConfig) (map[string]string, error) {
+	if !cfg.IsValid() {
+		return nil, fmt.Errorf("DeepL Translator 未設定憑證")
+	}
+
+	headers := map[string]string{
+		"Authorization": "DeepL-Auth-Key " + cfg.Key,
+		"Content-Type":  "application/json",
+	}
+
+	endpoint := cfg.GetEndpoint()
+
+	out := make(map[string]string, len(lines))
+	for i, chunk := range chunkLines(lines) {
+		if i > 0 {
+			select {
+			case <-time.After(requestGap):
+			case <-ctx.Done():
+				return out, ctx.Err()
+			}
+		}
+		// DeepL 支援多行一次請求
+		body := map[string]interface{}{
+			"text":           chunk.lines,
+			"source_lang":    from,
+			"target_lang":    to,
+			"split_sentences": "nonewlines",
+		}
+		b, _ := json.Marshal(body)
+
+		data, err := httpPost(ctx, endpoint, headers, string(b))
+		if err != nil {
+			return out, err
+		}
+		var result struct {
+			Translations []struct {
+				Text string `json:"text"`
+			} `json:"translations"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil {
+			return out, fmt.Errorf("DeepL Translator 回應解析失敗: %w", err)
+		}
+		if len(result.Translations) == 0 {
+			return out, fmt.Errorf("DeepL Translator 回應為空")
+		}
+		if len(result.Translations) != len(chunk.lines) {
+			return out, fmt.Errorf("DeepL Translator 行數不符: %d != %d", len(result.Translations), len(chunk.lines))
+		}
+		for j, src := range chunk.lines {
+			if t := strings.TrimSpace(result.Translations[j].Text); t != "" && t != src {
+				out[src] = t
+			}
+		}
+	}
+	return out, nil
+}
+
 // --- Youdao ---------------------------------------------------------------
+
+// YoudaoTranslateForTest exports youdaoTranslate for benchmarking.
+func YoudaoTranslateForTest(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+	return youdaoTranslate(ctx, from, to, lines)
+}
 
 func youdaoTranslate(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
 	headers := map[string]string{
@@ -344,6 +538,10 @@ func targetLang(service, target string) string {
 		return mapTarget(target, map[string]string{"zh-Hant": "zh-Hant", "zh-TW": "zh-Hant"})
 	case "youdao":
 		return mapTarget(target, map[string]string{"zh-Hant": "zh-CHT", "zh-TW": "zh-CHT"})
+	case "microsoft":
+		return mapTarget(target, map[string]string{"zh-Hant": "zh-Hant", "zh-TW": "zh-Hant", "zh": "zh-Hans"})
+	case "deepl":
+		return mapTarget(target, map[string]string{"zh-Hant": "ZH", "zh-TW": "ZH", "zh": "ZH"})
 	}
 	return target
 }
@@ -362,10 +560,27 @@ func normalizeSource(lang string) string {
 // Translate translates every line into target. The workload is first split
 // into two halves — Google and Caiyun translate theirs in parallel (2000-char
 // batches, 450ms gap). Any lines a service failed to translate are retried
-// down the fallback chain (the other parallel service first, then Youdao).
+// down the fallback chain (the other parallel service first, then Youdao, then Microsoft Translator, then DeepL if configured).
 // Returns a source->translation map.
-func Translate(ctx context.Context, from, target string, lines []string) (map[string]string, error) {
-	return translateWith(ctx, from, target, lines, googleTranslate, caiyunTranslate, youdaoTranslate)
+// microsoftCfg and deepLCfg are optional: pass zero value or omit to disable.
+func Translate(ctx context.Context, from, target string, lines []string, microsoftCfg ...MicrosoftConfig) (map[string]string, error) {
+	var msCfg MicrosoftConfig
+	if len(microsoftCfg) > 0 {
+		msCfg = microsoftCfg[0]
+	}
+	// DeepL config from environment (optional)
+	deepLKey, deepLEndpoint := GetDeepLConfigFromEnv()
+	var dlCfg DeepLConfig
+	if deepLKey != "" {
+		dlCfg = DeepLConfig{Key: deepLKey, Endpoint: deepLEndpoint}
+	}
+	return translateWith(ctx, from, target, lines, googleTranslate, caiyunTranslate, youdaoTranslate, msCfg, dlCfg)
+}
+
+// GetDeepLConfigFromEnv reads DeepL config from environment variables.
+// This allows the translate package to work without importing config package.
+func GetDeepLConfigFromEnv() (key, endpoint string) {
+	return os.Getenv("DEEPL_KEY"), os.Getenv("DEEPL_ENDPOINT")
 }
 
 func translateWith(
@@ -373,6 +588,8 @@ func translateWith(
 	from, target string,
 	lines []string,
 	google, caiyun, youdao serviceFunc,
+	microsoftCfg MicrosoftConfig,
+	deepLCfg DeepLConfig,
 ) (map[string]string, error) {
 	unique := make([]string, 0, len(lines))
 	seen := map[string]bool{}
@@ -436,14 +653,31 @@ func translateWith(
 	}
 
 	// Fallback chain for lines the two parallel services failed to translate:
-	// try the other parallel service first, then Youdao.
+	// try the other parallel service first, then Microsoft Translator, then DeepL (if configured).
+	// Youdao is disabled temporarily because its endpoint frequently times out.
 	chain := []struct {
 		name string
-		fn   serviceFunc
+		fn   func(context.Context, string, string, []string) (map[string]string, error)
 	}{
 		{"caiyun", caiyun},
 		{"google", google},
-		{"youdao", youdao},
+		// {"youdao", youdao},  // disabled: aidemo.youdao.com frequently times out
+	}
+	if microsoftCfg.IsValid() {
+		chain = append(chain, struct {
+			name string
+			fn   func(context.Context, string, string, []string) (map[string]string, error)
+		}{"microsoft", func(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+			return microsoftTranslate(ctx, from, to, lines, microsoftCfg)
+		}})
+	}
+	if deepLCfg.IsValid() {
+		chain = append(chain, struct {
+			name string
+			fn   func(context.Context, string, string, []string) (map[string]string, error)
+		}{"deepl", func(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+			return deepLTranslate(ctx, from, to, lines, deepLCfg)
+		}})
 	}
 	for _, svc := range chain {
 		if len(missing) == 0 {

@@ -182,5 +182,19 @@
   "summary.speak_unsupported": "此版本不支持语音朗读",
   "summary.speak_nothing": "还没有可朗读的总结内容",
   "summary.synth": "神经音质合成中…",
-  "summary.neural_unavailable": "神经音质无法取得（网络问题），改用系统朗读"
+  "summary.neural_unavailable": "神经音质无法取得（网络问题），改用系统朗读",
+  "settings.subtitle": "字幕设置",
+  "settings.translation_fallback": "翻译备援服务",
+  "settings.microsoft_translator": "Microsoft Translator (官方 API)",
+  "settings.microsoft_translator_desc": "免费额度 200 万字符/月，需自备 Azure 凭证 (BYOK)。不填不影响基本翻译。",
+  "settings.ms_translator_key": "API Key",
+  "settings.ms_translator_endpoint": "端点",
+  "settings.ms_translator_endpoint_desc": "文本端点，如 https://api.cognitive.microsofttranslator.com/",
+  "settings.ms_translator_region": "区域",
+  "settings.ms_translator_region_desc": "如 southeastasia、eastasia、eastus 等",
+  "settings.deepl": "DeepL Free API",
+  "settings.deepl_desc": "免费额度 50 万字符/月，需自备 DeepL 凭证 (BYOK)。不填不影响基本翻译。",
+  "settings.deepl_key": "API Key",
+  "settings.deepl_endpoint": "端点",
+  "settings.deepl_endpoint_desc": "免费版预设 api-free.deepl.com，付费版用 api.deepl.com"
 }

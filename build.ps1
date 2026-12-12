@@ -70,9 +70,11 @@ foreach ($asset in $assets) {
     Write-Host "  $asset" -ForegroundColor Gray
 }
 
-# Copy libmpv-2.dll if exists (for libmpv build)
+# Copy libmpv-2.dll if exists (for libmpv build). Prefer the full ~98 MB
+# YTDual build (complete codec set) over the slim C:\mpv shared library.
 if (-not $NoLibMpv) {
     $libmpvPaths = @(
+        "C:\Program Files\YTDual\lib\libmpv-2.dll",
         "C:\mpv\lib\libmpv-2.dll",
         "C:\mpv\bin\libmpv-2.dll",
         ".\libmpv-2.dll",

@@ -1399,6 +1399,16 @@ function applySettingsToUI(cfg) {
   document.getElementById('dualSubtitle').checked = cfg.dual_subtitle === true;
   document.getElementById('dualTargetLang').value = cfg.dual_target_lang || 'en';
   document.getElementById('defaultSubLang').value = cfg.default_sub_lang || '';
+  
+  // Microsoft Translator
+  document.getElementById('msTranslatorKey').value = cfg.ms_translator_key || '';
+  document.getElementById('msTranslatorEndpoint').value = cfg.ms_translator_endpoint || '';
+  document.getElementById('msTranslatorRegion').value = cfg.ms_translator_region || '';
+  
+  // DeepL
+  document.getElementById('deepLKey').value = cfg.deepl_key || '';
+  document.getElementById('deepLEndpoint').value = cfg.deepl_endpoint || '';
+  
   applyTheme(cfg.theme || 'dark');
   i18n.init(cfg.language || 'zh-TW');
 }
@@ -1441,7 +1451,14 @@ function collectSettingsFromUI() {
     vo_renderer: document.getElementById('voRendererSelect').value,
     dual_subtitle: document.getElementById('dualSubtitle').checked,
     dual_target_lang: document.getElementById('dualTargetLang').value,
-    default_sub_lang: document.getElementById('defaultSubLang').value
+    default_sub_lang: document.getElementById('defaultSubLang').value,
+    // Microsoft Translator
+    ms_translator_key: (document.getElementById('msTranslatorKey').value || '').trim(),
+    ms_translator_endpoint: (document.getElementById('msTranslatorEndpoint').value || '').trim(),
+    ms_translator_region: (document.getElementById('msTranslatorRegion').value || '').trim(),
+    // DeepL
+    deepl_key: (document.getElementById('deepLKey').value || '').trim(),
+    deepl_endpoint: (document.getElementById('deepLEndpoint').value || '').trim()
   };
 }
 
@@ -1841,6 +1858,55 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindEvent('saveSettingsBtn', 'click', saveSettings);
   bindEvent('resetSettingsBtn', 'click', resetSettings);
   bindEvent('validatePathsBtn', 'click', validatePaths);
+  bindEvent('testMsTranslatorBtn', 'click', async () => {
+    const key = document.getElementById('msTranslatorKey').value.trim();
+    const endpoint = document.getElementById('msTranslatorEndpoint').value.trim();
+    const region = document.getElementById('msTranslatorRegion').value.trim();
+    const statusEl = document.getElementById('msTranslatorTestStatus');
+    if (!key || !endpoint || !region) {
+      statusEl.textContent = '請先填寫 Key、端點、區域';
+      statusEl.style.color = 'var(--error)';
+      return;
+    }
+    const btn = document.getElementById('testMsTranslatorBtn');
+    btn.disabled = true;
+    statusEl.textContent = '測試中...';
+    statusEl.style.color = 'var(--fg-muted)';
+    try {
+      await mygo.call('SettingsService.TestMSTranslator', key, endpoint, region);
+      statusEl.textContent = '✓ 連線成功，可正常翻譯';
+      statusEl.style.color = 'var(--success)';
+    } catch (e) {
+      statusEl.textContent = '✗ 失敗: ' + (e.message || String(e));
+      statusEl.style.color = 'var(--error)';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  bindEvent('testDeepLBtn', 'click', async () => {
+    const key = document.getElementById('deepLKey').value.trim();
+    const endpoint = document.getElementById('deepLEndpoint').value.trim() || 'https://api-free.deepl.com/v2/translate';
+    const statusEl = document.getElementById('deepLTestStatus');
+    if (!key) {
+      statusEl.textContent = '請先填寫 API Key';
+      statusEl.style.color = 'var(--error)';
+      return;
+    }
+    const btn = document.getElementById('testDeepLBtn');
+    btn.disabled = true;
+    statusEl.textContent = '測試中...';
+    statusEl.style.color = 'var(--fg-muted)';
+    try {
+      await mygo.call('SettingsService.TestDeepL', key, endpoint);
+      statusEl.textContent = '✓ 連線成功，可正常翻譯';
+      statusEl.style.color = 'var(--success)';
+    } catch (e) {
+      statusEl.textContent = '✗ 失敗: ' + (e.message || String(e));
+      statusEl.style.color = 'var(--error)';
+    } finally {
+      btn.disabled = false;
+    }
+  });
   bindEvent('playbackMode', 'change', e => {
     toggleExternalPlayerRows(e.target.value === 'internal');
   });
@@ -1945,6 +2011,31 @@ document.addEventListener('DOMContentLoaded', async () => {
       loadYTSubscriptions();
     } catch (e) {
       showToast('匯入失敗: ' + e.message, 'error');
+    }
+  });
+  bindEvent('verifyCookiesBtn', 'click', async () => {
+    const btn = document.getElementById('verifyCookiesBtn');
+    const statusEl = document.getElementById('cookiesStatus');
+    btn.disabled = true;
+    statusEl.textContent = '驗證中...';
+    statusEl.style.color = 'var(--fg-muted)';
+    try {
+      const result = await mygo.call('SettingsService.ValidateCookies');
+      if (result.valid) {
+        statusEl.textContent = '✓ ' + result.message;
+        statusEl.style.color = 'var(--success)';
+        showToast('Cookie 有效', 'success');
+      } else {
+        statusEl.textContent = '✗ ' + result.message;
+        statusEl.style.color = 'var(--error)';
+        showToast(result.message, 'error');
+      }
+    } catch (e) {
+      statusEl.textContent = '✗ 驗證失敗: ' + e.message;
+      statusEl.style.color = 'var(--error)';
+      showToast('驗證失敗: ' + e.message, 'error');
+    } finally {
+      btn.disabled = false;
     }
   });
   bindEvent('clearSubtitlesBtn', 'click', async () => {

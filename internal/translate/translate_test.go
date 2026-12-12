@@ -60,8 +60,12 @@ func TestTranslateWithParallelSplitAndFallback(t *testing.T) {
 		}
 		return out, nil
 	}
+	// Microsoft Translator config (empty = disabled)
+	msCfg := MicrosoftConfig{}
+	// DeepL config (empty = disabled)
+	dlCfg := DeepLConfig{}
 
-	got, err := translateWith(context.Background(), "en", "zh-Hant", lines, google, caiyun, youdao)
+	got, err := translateWith(context.Background(), "en", "zh-Hant", lines, google, caiyun, youdao, msCfg, dlCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +87,7 @@ func TestTranslateWithAllServicesFail(t *testing.T) {
 	fail := func(ctx context.Context, from, to string, in []string) (map[string]string, error) {
 		return nil, errors.New("down")
 	}
-	_, err := translateWith(context.Background(), "en", "zh-Hant", []string{"x"}, fail, fail, fail)
+	_, err := translateWith(context.Background(), "en", "zh-Hant", []string{"x"}, fail, fail, fail, MicrosoftConfig{}, DeepLConfig{})
 	if err == nil {
 		t.Fatal("expected error when all services fail")
 	}
@@ -100,7 +104,7 @@ func TestDedupesEmptyAndDuplicateLines(t *testing.T) {
 		return out, nil
 	}
 	got, err := translateWith(context.Background(), "en", "zh-Hant",
-		[]string{"dup", "", "dup", "dup"}, svc, svc, svc)
+		[]string{"dup", "", "dup", "dup"}, svc, svc, svc, MicrosoftConfig{}, DeepLConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,6 +34,25 @@ const (
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 const youtubeReferer = "https://www.youtube.com"
 
+// sameLanguage reports whether two language codes refer to the same language
+// for dual-subtitle purposes. Chinese variants (zh-Hans, zh-Hant, zh-TW, zh-CN, zh)
+// are all treated as "Chinese" so we don't produce a redundant second track.
+func sameLanguage(a, b string) bool {
+	if a == b {
+		return true
+	}
+	normalize := func(s string) string {
+		s = strings.ToLower(s)
+		// All Chinese variants collapse to "zh"
+		switch s {
+		case "zh", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "zh-hk", "zh-sg":
+			return "zh"
+		}
+		return s
+	}
+	return normalize(a) == normalize(b)
+}
+
 type PlayerService struct {
 	mpv             *mpv.MPV
 	currentURL      string
@@ -1163,7 +1182,7 @@ func (p *PlayerService) autoEnableSubtitle(ctx context.Context, info *yt.VideoIn
 	p.subAddDirect(origPath)
 
 	cfg, _ := config.Load()
-	if cfg.DualSubtitle && cfg.DualTargetLang != "" && cfg.DualTargetLang != asrLang {
+	if cfg.DualSubtitle && cfg.DualTargetLang != "" && !sameLanguage(cfg.DualTargetLang, asrLang) {
 		if path := p.buildTranslatorDualSubtitle(ctx, origPath, asrLang, cfg.DualTargetLang); path != "" {
 			p.subMu.Lock()
 			p.subCur = asrLang
@@ -1329,9 +1348,37 @@ func (p *PlayerService) buildTranslatorDualSubtitle(ctx context.Context, origPat
 	}
 	if len(pending) > 0 {
 		started := time.Now()
-		merged, err := translate.Translate(ctx, sourceLang, targetLang, pending)
+		msKey, msEndpoint, msRegion := config.GetMSTranslatorConfig()
+		var msCfg translate.MicrosoftConfig
+		if msKey != "" && msEndpoint != "" && msRegion != "" {
+			msCfg = translate.MicrosoftConfig{
+				Key:      msKey,
+				Endpoint: msEndpoint,
+				Region:   msRegion,
+			}
+		}
+		dlKey, dlEndpoint := config.GetDeepLConfig()
+		var dlCfg translate.DeepLConfig
+		if dlKey != "" {
+			dlCfg = translate.DeepLConfig{
+				Key:      dlKey,
+				Endpoint: dlEndpoint,
+			}
+		}
+		merged, err := translate.Translate(ctx, sourceLang, targetLang, pending, msCfg)
 		if err != nil {
 			log.Printf("[player] subtitle translation partial: %v", err)
+		}
+		// Try DeepL as additional fallback if Microsoft also failed
+		if dlCfg.IsValid() && len(merged) < len(pending) {
+			dlMerged, dlErr := translate.DeepLTranslateForTest(ctx, sourceLang, targetLang, pending, dlCfg)
+			if dlErr == nil {
+				for line, tr := range dlMerged {
+					if _, ok := merged[line]; !ok {
+						merged[line] = tr
+					}
+				}
+			}
 		}
 		for line, tr := range merged {
 			known[line] = tr

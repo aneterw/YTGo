@@ -742,6 +742,7 @@
               </div>
               <div class="setting-control">
                 <button class="btn btn-secondary" id="importCookiesBtn" data-i18n="settings.import_cookies_btn">選擇檔案</button>
+                <button class="btn btn-secondary" id="verifyCookiesBtn" style="margin-left:8px;">驗證 Cookie</button>
                 <span id="cookiesStatus" style="color:var(--fg-muted);font-size:12px;"></span>
               </div>
             </div>
@@ -987,7 +988,84 @@
                 </select>
               </div>
             </div>
-          </div>
+            
+            <div class="settings-section">
+              <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96L12 12.01l8.73-5.05"/><path d="M12 22.08V12"/></svg> 翻譯備援服務</h3>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">Microsoft Translator (官方 API)</span>
+                  <span class="setting-label-desc">免費額度 200 萬字符/月，需自備 Azure 憑證 (BYOK)。不填不影響基本翻譯。</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">API Key</span>
+                </div>
+                <div class="setting-control">
+                  <input type="password" class="setting-input" id="msTranslatorKey" placeholder="Azure Translator KEY 1">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">端點</span>
+                  <span class="setting-label-desc">文字端點，如 https://api.cognitive.microsofttranslator.com/</span>
+                </div>
+                <div class="setting-control">
+                  <input type="text" class="setting-input" id="msTranslatorEndpoint" placeholder="https://api.cognitive.microsofttranslator.com/">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">區域</span>
+                  <span class="setting-label-desc">如 southeastasia、eastasia、eastus 等</span>
+                </div>
+                <div class="setting-control">
+                  <input type="text" class="setting-input" id="msTranslatorRegion" placeholder="southeastasia">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">連線測試</span>
+                </div>
+                <div class="setting-control">
+                  <button class="btn btn-secondary" id="testMsTranslatorBtn" data-i18n="settings.test_connection">測試 Microsoft Translator</button>
+                  <span id="msTranslatorTestStatus" style="margin-left:12px;font-size:12px;color:var(--fg-muted);"></span>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">DeepL Free API</span>
+                  <span class="setting-label-desc">免費額度 50 萬字符/月，需自備 DeepL 憑證 (BYOK)。不填不影響基本翻譯。</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">API Key</span>
+                </div>
+                <div class="setting-control">
+                  <input type="password" class="setting-input" id="deepLKey" placeholder="DeepL API Key">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">端點</span>
+                  <span class="setting-label-desc">免費版預設 api-free.deepl.com，付費版用 api.deepl.com</span>
+                </div>
+                <div class="setting-control">
+                  <input type="text" class="setting-input" id="deepLEndpoint" placeholder="https://api-free.deepl.com/v2/translate">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label">
+                  <span class="setting-label-title">連線測試</span>
+                </div>
+                <div class="setting-control">
+                  <button class="btn btn-secondary" id="testDeepLBtn" data-i18n="settings.test_connection">測試 DeepL</button>
+                  <span id="deepLTestStatus" style="margin-left:12px;font-size:12px;color:var(--fg-muted);"></span>
+                </div>
+              </div>
+            </div>
 
           <div class="settings-section">
             <h3 class="settings-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> <span data-i18n="settings.appearance">外觀設定</span></h3>

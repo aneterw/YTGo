@@ -27,6 +27,31 @@ func (SearchService) Search(ctx context.Context, keyword string, page int, pageT
 	if page == 1 {
 		if list, err := yt.YTDLPSearchCached(ctx, keyword, perPage); err == nil && len(list) >= perPage {
 			go yt.YTDLPSearchCached(context.Background(), keyword, maxCount)
+			// Enrich first 30 with like_count + published_at via YouTube Data API
+			ids := make([]string, len(list))
+			for i, v := range list {
+				ids[i] = v.VideoID
+			}
+			cfg, _ := config.Load()
+			if cfg.APIKey != "" {
+				metas := yt.GetVideoMetas(ctx, ids, cfg.APIKey)
+				for i := range list {
+					if meta, ok := metas[list[i].VideoID]; ok {
+						if meta.LikeCount > 0 {
+							list[i].LikeCount = int(meta.LikeCount)
+						}
+						if meta.ViewCount > 0 {
+							list[i].ViewCount = int(meta.ViewCount)
+						}
+						if !meta.PublishedAt.IsZero() {
+							list[i].PublishedAt = meta.PublishedAt
+						}
+						if meta.Duration != "" {
+							list[i].Duration = meta.Duration
+						}
+					}
+				}
+			}
 			res := sliceSearchPage(list, keyword, 1, perPage, maxCount)
 			// We're topping up to 180 in the background, so tell the UI more
 			// pages exist even though this 30-result page looks complete.
@@ -41,6 +66,31 @@ func (SearchService) Search(ctx context.Context, keyword string, page int, pageT
 	if err != nil {
 		log.Printf("[Search] FAILED: %v", err)
 		return nil, err
+	}
+	// Enrich all videos with like_count + published_at via YouTube Data API
+	cfg, _ := config.Load()
+	if cfg.APIKey != "" && len(list) > 0 {
+		ids := make([]string, len(list))
+		for i, v := range list {
+			ids[i] = v.VideoID
+		}
+		metas := yt.GetVideoMetas(ctx, ids, cfg.APIKey)
+		for i := range list {
+			if meta, ok := metas[list[i].VideoID]; ok {
+				if meta.LikeCount > 0 {
+					list[i].LikeCount = int(meta.LikeCount)
+				}
+				if meta.ViewCount > 0 {
+					list[i].ViewCount = int(meta.ViewCount)
+				}
+				if !meta.PublishedAt.IsZero() {
+					list[i].PublishedAt = meta.PublishedAt
+				}
+				if meta.Duration != "" {
+					list[i].Duration = meta.Duration
+				}
+			}
+		}
 	}
 	res := sliceSearchPage(list, keyword, page, perPage, maxCount)
 	log.Printf("[Search] OK: %d results, page %d/%d", len(list), res.Page, res.TotalPages)

@@ -42,6 +42,15 @@ type Config struct {
 
 	Hwdec       string `json:"hwdec"`
 	VORenderer  string `json:"vo_renderer"`
+
+	// Microsoft Translator (BYOK - 選用備援)
+	MSTranslatorKey      string `json:"ms_translator_key"`
+	MSTranslatorEndpoint string `json:"ms_translator_endpoint"`
+	MSTranslatorRegion   string `json:"ms_translator_region"`
+
+	// DeepL Translator (BYOK - 選用備援)
+	DeepLKey      string `json:"deepl_key"`
+	DeepLEndpoint string `json:"deepl_endpoint"` // 可選，預設 api-free.deepl.com
 }
 
 type OAuthToken struct {
@@ -229,5 +238,36 @@ func SetCookies(cookies map[string]string) error {
 		return err
 	}
 	cfg.CookiesAll = cookies
+	return cfg.Save()
+}
+
+func GetMSTranslatorConfig() (key, endpoint, region string) {
+	cfg, _ := Load()
+	return cfg.MSTranslatorKey, cfg.MSTranslatorEndpoint, cfg.MSTranslatorRegion
+}
+
+func SetMSTranslatorConfig(key, endpoint, region string) error {
+	cfg, err := Load()
+	if err != nil {
+		return err
+	}
+	cfg.MSTranslatorKey = key
+	cfg.MSTranslatorEndpoint = endpoint
+	cfg.MSTranslatorRegion = region
+	return cfg.Save()
+}
+
+func GetDeepLConfig() (key, endpoint string) {
+	cfg, _ := Load()
+	return cfg.DeepLKey, cfg.DeepLEndpoint
+}
+
+func SetDeepLConfig(key, endpoint string) error {
+	cfg, err := Load()
+	if err != nil {
+		return err
+	}
+	cfg.DeepLKey = key
+	cfg.DeepLEndpoint = endpoint
 	return cfg.Save()
 }

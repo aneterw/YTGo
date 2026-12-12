@@ -4,11 +4,15 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 
 	"ytgo/internal/config"
+	"ytgo/internal/translate"
 	"ytgo/internal/yt"
 )
 
@@ -164,6 +168,83 @@ func (SettingsService) SubtitleStats(ctx context.Context) (map[string]any, error
 	}, nil
 }
 
+// ValidateCookies checks if the stored YouTube cookies are still valid.
+func (SettingsService) ValidateCookies(ctx context.Context) (map[string]any, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.CookiesAll) == 0 {
+		return map[string]any{
+			"valid":  false,
+			"count":  0,
+			"message": "未匯入任何 Cookie",
+		}, nil
+	}
+
+	// Check key YouTube session cookies
+	required := []string{"SID", "SSID", "HSID"}
+	missing := make([]string, 0, 3)
+	for _, key := range required {
+		if cfg.CookiesAll[key] == "" {
+			missing = append(missing, key)
+		}
+	}
+
+	if len(missing) > 0 {
+		return map[string]any{
+			"valid":  false,
+			"count":  len(cfg.CookiesAll),
+			"message": fmt.Sprintf("缺少關鍵 Cookie: %v — 請重新匯入", strings.Join(missing, ", ")),
+		}, nil
+	}
+
+	// Quick validation: try a lightweight YouTube request with these cookies
+	cookieHeader := ""
+	for k, v := range cfg.CookiesAll {
+		if v != "" {
+			cookieHeader += fmt.Sprintf("%s=%s; ", k, v)
+		}
+	}
+	if cookieHeader == "" {
+		return map[string]any{
+			"valid":  false,
+			"count":  len(cfg.CookiesAll),
+			"message": "Cookie 內容為空",
+		}, nil
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://www.youtube.com/", nil)
+	req.Header.Set("Cookie", strings.TrimSpace(cookieHeader))
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return map[string]any{
+			"valid":  false,
+			"count":  len(cfg.CookiesAll),
+			"message": "驗證失敗 (網路錯誤): " + err.Error(),
+		}, nil
+	}
+	defer resp.Body.Close()
+
+	// If we get a 302 to login page, cookies are expired
+	if resp.StatusCode == http.StatusFound && strings.Contains(resp.Header.Get("Location"), "signin") {
+		return map[string]any{
+			"valid":  false,
+			"count":  len(cfg.CookiesAll),
+			"message": "Cookie 已過期 — 請重新匯入",
+		}, nil
+	}
+
+	return map[string]any{
+		"valid":  true,
+		"count":  len(cfg.CookiesAll),
+		"message": fmt.Sprintf("Cookie 有效 (%d 筆)", len(cfg.CookiesAll)),
+	}, nil
+}
+
 // ClearSubtitles deletes all stored subtitle files and reports how many / how
 // much space was freed.
 func (SettingsService) ClearSubtitles(ctx context.Context) (map[string]any, error) {
@@ -181,6 +262,37 @@ func (SettingsService) ClearSubtitles(ctx context.Context) (map[string]any, erro
 
 func (SettingsService) GetYTDLPVersion(ctx context.Context) (string, error) {
 	return yt.GetYTDLPVersion(), nil
+}
+
+func (SettingsService) TestMSTranslator(ctx context.Context, key, endpoint, region string) error {
+	if key == "" || endpoint == "" || region == "" {
+		return fmt.Errorf("缺少必要參數")
+	}
+	cfg := translate.MicrosoftConfig{
+		Key:      key,
+		Endpoint: endpoint,
+		Region:   region,
+	}
+	testText := []string{"測試翻譯"}
+	_, err := translate.MicrosoftTranslateForTest(ctx, "zh-Hans", "en", testText, cfg)
+	return err
+}
+
+func (SettingsService) TestDeepL(ctx context.Context, key, endpoint string) error {
+	if key == "" {
+		return fmt.Errorf("缺少 API Key")
+	}
+	if endpoint == "" {
+		endpoint = "https://api-free.deepl.com/v2/translate"
+	}
+	cfg := translate.DeepLConfig{
+		Key:      key,
+		Endpoint: endpoint,
+	}
+	testText := []string{"測試翻譯"}
+	// DeepL uses "ZH" for Chinese source, "EN-US" for English target
+	_, err := translate.DeepLTranslateForTest(ctx, "ZH", "EN-US", testText, cfg)
+	return err
 }
 
 func browseDialog(title string, directory bool, fileTypes []string) (string, error) {

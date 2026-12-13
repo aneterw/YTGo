@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>YTGo - 原生媒體播放器</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg: #0d1117; --fg: #e6edf3; --muted: #7d8590; --accent: #4f8cfa; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: "Microsoft JhengHei", sans-serif; overflow: hidden; }
+  #stage { position: absolute; inset: 0 0 92px 0; display: flex; align-items: center; justify-content: center; }
+  #shakaVideo { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+
+  /* Subtitle frame = the actual video content box (letterbox-aware). */
+  #frame { position: absolute; overflow: hidden; pointer-events: none; z-index: 5; }
+  #subOverlay {
+    position: absolute; left: 0; right: 0; text-align: center;
+    white-space: pre-line; line-height: 1.35; font-size: 40px; color: #fff;
+    text-shadow: 0 0 4px #000, 1px 1px 2px #000, -1px -1px 2px #000;
+    padding: 3px 10px; border-radius: 4px; background: transparent; display: none;
+  }
+
+  #status { position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,.75); padding: 6px 16px; border-radius: 6px; font-size: 13px; color: var(--muted); display: none; z-index: 20; }
+
+  #bottom {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    background: linear-gradient(0deg, rgba(0,0,0,.6), rgba(0,0,0,.25));
+    padding: 8px 16px 12px; z-index: 10;
+    transition: opacity .25s ease, transform .25s ease;
+  }
+  #bottom.hidden { opacity: 0; transform: translateY(24px); pointer-events: none; }
+  body.hidecursor, body.hidecursor * { cursor: none; }
+  #progressWrap { height: 16px; cursor: pointer; position: relative; }
+  #progressTrack { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); height: 4px; background: #30363d; border-radius: 2px; }
+  #progressFill { position: absolute; left: 0; top: 50%; transform: translateY(-50%); height: 4px; width: 0%; background: var(--accent); border-radius: 2px; }
+  #progressThumb { position: absolute; top: 50%; transform: translate(-50%,-50%); width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 0 4px rgba(0,0,0,.6); opacity: 0; transition: opacity .15s; }
+  #progressWrap:hover #progressThumb, #progressWrap.dragging #progressThumb { opacity: 1; }
+  #time { font-size: 12px; color: var(--muted); margin: 4px 0 8px; }
+  .controls { display: flex; align-items: center; gap: 6px; }
+  .controls .spacer { flex: 1; }
+  .ctl-btn {
+    background: none; border: none; color: var(--fg); padding: 6px 8px; border-radius: 6px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .ctl-btn:hover { background: rgba(79,140,250,.35); }
+  .ctl-btn svg { display: block; }
+  .ctl-btn.active { color: var(--accent); }
+  .ctl-select {
+    background: #21262d; color: var(--fg); border: 1px solid #30363d;
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; cursor: pointer; max-width: 160px;
+  }
+  #speedBtn { font-size: 13px; min-width: 46px; }
+  #vol { width: 80px; accent-color: var(--accent); }
+  #delay { display: inline-flex; align-items: center; gap: 6px; }
+  #delayValue { font-size: 12px; color: var(--muted); min-width: 52px; text-align: right; }
+  #delaySlider { width: 100px; accent-color: var(--accent); }
+
+  /* Subtitle style panel (font/size/position/color), Word-like. */
+  #subPanel {
+    position: absolute; right: 16px; bottom: 100px; z-index: 30; display: none;
+    width: 280px; background: rgba(22,27,34,.97); border: 1px solid #30363d; border-radius: 10px;
+    padding: 12px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.5);
+  }
+  #subPanel.open { display: block; }
+  .spHead { display: flex; align-items: center; margin-bottom: 8px; }
+  .spHead span { font-size: 13px; color: var(--muted); }
+  .spHead button { margin-left: auto; background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px;padding:2px 6px;border-radius:4px;}
+  .spHead button:hover { background:#30363d;color:var(--fg); }
+  .spRow { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .spRow label { font-size: 12px; color: var(--muted); width: 34px; flex-shrink: 0; }
+  .spRow select, .spRow input[type=range] { flex: 1; }
+  .spRow select {
+    background: #21262d; color: var(--fg); border: 1px solid #30363d; border-radius: 6px;
+    padding: 6px 8px; font-size: 13px; cursor: pointer; width: 100%;
+  }
+  .spRow .val { font-size: 12px; color: var(--muted); min-width: 34px; text-align: right; }
+  #sizeSlider, #posSlider, #bgSlider { accent-color: var(--accent); }
+  #colorRow { display: flex; align-items: center; gap: 6px; flex: 1; }
+  .swatch { width: 22px; height: 22px; border-radius: 4px; border: 2px solid transparent; cursor: pointer; }
+  .swatch.sel { border-color: var(--accent); }
+  #colorPick { width: 28px; height: 26px; padding: 0; border: 1px solid #30363d; border-radius: 4px; background: #21262d; cursor: pointer; }
+  /* Word/Excel-like font picker: each row is rendered in its own typeface so
+     you pick by how the 字形 (glyph shape) looks, not just the name. */
+  .fontpick { position: relative; flex: 1; min-width: 0; }
+  .fontpick-btn {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: #21262d; color: var(--fg); border: 1px solid #30363d; border-radius: 6px;
+    padding: 6px 8px; font-size: 13px; cursor: pointer;
+  }
+  .fontpick-btn:hover { background: #30363d; }
+  .fp-current { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fp-caret { color: var(--muted); flex-shrink: 0; }
+  .fontpick-list {
+    position: absolute; bottom: 100%; left: 0; right: 0; z-index: 60; margin-bottom: 4px;
+    max-height: 240px; overflow-y: auto; background: #1c2128;
+    border: 1px solid #30363d; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.55);
+  }
+  .fontpick-item {
+    display: flex; align-items: center; gap: 10px; padding: 5px 10px; cursor: pointer;
+    color: var(--fg); font-size: 14px;
+  }
+  .fontpick-item:hover { background: rgba(79,140,250,.2); }
+  .fontpick-item.sel { background: rgba(79,140,250,.35); }
+  .fp-sample { flex: 0 0 42px; text-align: center; color: var(--fg); }
+  .fp-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spHint { font-size: 11px; color: var(--muted); margin-top: 6px; }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <video id="shakaVideo" playsinline></video>
+    <audio id="shakaAudio"></audio>
+    <div id="frame"><div id="subOverlay"></div></div>
+  </div>
+  <div id="status"></div>
+
+  <div id="subPanel">
+    <div class="spHead"><span>字幕設定</span><button id="spClose" title="關閉">×</button></div>
+    <div class="spRow">
+      <label>字體</label>
+      <div class="fontpick" id="fontPickWrap">
+        <button type="button" class="fontpick-btn" id="fontPickBtn">
+          <span id="fontPickCurrent" class="fp-current">Microsoft JhengHei</span><span class="fp-caret">▾</span>
+        </button>
+        <div class="fontpick-list" id="fontPickList" style="display:none;"></div>
+      </div>
+    </div>
+    <div class="spRow">
+      <label>字号</label>
+      <input type="range" id="sizeSlider" min="16" max="96" step="2" value="40">
+      <span class="val" id="sizeVal">40px</span>
+    </div>
+    <div class="spRow">
+      <label>位置</label>
+      <input type="range" id="posSlider" min="0" max="100" value="0">
+      <span class="val" id="posVal">0%</span>
+    </div>
+    <div class="spRow">
+      <label>顏色</label>
+      <div id="colorRow"></div>
+      <input type="color" id="colorPick" value="#ffffff">
+    </div>
+    <div class="spRow">
+      <label>背景</label>
+      <input type="range" id="bgSlider" min="0" max="100" step="5" value="55">
+      <span class="val" id="bgVal">55%</span>
+    </div>
+    <div class="spHint">位置 0% = 畫面底端、100% = 畫面頂端；字号以像素(px)計；背景為字幕後的黑色底透明度。</div>
+  </div>
+
+  <div id="bottom">
+    <div id="progressWrap"><div id="progressTrack"></div><div id="progressFill"></div><div id="progressThumb"></div></div>
+    <div id="time">00:00 / 00:00</div>
+    <div class="controls">
+      <button class="ctl-btn" id="backBtn" title="返回列表 (Esc)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <button class="ctl-btn" id="skipBack" title="快退 10 秒 (←)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+      </button>
+      <button class="ctl-btn" id="playBtn" title="播放/暫停 (空格)">
+        <svg id="playIco" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+        <svg id="pauseIco" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+      </button>
+      <button class="ctl-btn" id="skipFwd" title="快進 10 秒 (→)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+      </button>
+      <button class="ctl-btn" id="speedBtn" title="倍速">1.00x</button>
+      <button class="ctl-btn" id="ccBtn" title="字幕開關">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 10h4a2 2 0 0 1 2 2v0a2 2 0 0 1-2 2h-4v-6z"/><path d="M6 10h3a2 2 0 0 1 2 2 2 2 0 0 1-2 2H6v-6z"/>
+        </svg>
+      </button>
+      <select class="ctl-select" id="subSel" title="字幕語言"><option value="">字幕：無</option></select>
+      <button class="ctl-btn" id="fontBtn" title="字幕字體/大小/位置/顏色">
+        <span style="font-size:14px;font-weight:600;">Aa</span>
+      </button>
+      <span class="spacer"></span>
+      <div id="delay" title="音訊延遲">
+        <span id="delayValue">A 0.0s</span>
+        <input type="range" id="delaySlider" min="-10" max="10" step="0.1" value="0">
+      </div>
+      <button class="ctl-btn" id="muteBtn" title="靜音">
+        <svg id="volHighIco" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        <svg id="volMuteIco" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+      </button>
+      <input type="range" id="vol" min="0" max="100" value="100">
+      <button class="ctl-btn" id="fsBtn" title="全螢幕">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+      </button>
+    </div>
+  </div>
+  <script src="native.js"></script>
+</body>
+</html>

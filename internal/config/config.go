@@ -43,6 +43,11 @@ type Config struct {
 	Hwdec       string `json:"hwdec"`
 	VORenderer  string `json:"vo_renderer"`
 
+	// Subtitle appearance (font/size/color/background/position) shared by the
+	// native player and applied to mpv's sub-* options. Zero/empty fields mean
+	// "use the player's built-in default".
+	SubtitleStyle SubtitleStyle `json:"subtitle_style"`
+
 	// Microsoft Translator (BYOK - 選用備援)
 	MSTranslatorKey      string `json:"ms_translator_key"`
 	MSTranslatorEndpoint string `json:"ms_translator_endpoint"`
@@ -58,6 +63,17 @@ type OAuthToken struct {
 	RefreshToken string `json:"refresh_token"`
 	Expiry       int64  `json:"expiry"`
 	TokenType    string `json:"token_type"`
+}
+
+// SubtitleStyle holds the user's subtitle appearance. Size is px; Bg is a
+// 0–100 black-background opacity; Pos is 0 (bottom) – 100 (top). Empty
+// Font / Color and zero Size / Bg / Pos mean "not set — use defaults".
+type SubtitleStyle struct {
+	Font  string `json:"font"`
+	Size  int    `json:"size"`
+	Color string `json:"color"`
+	Bg    int    `json:"bg"`
+	Pos   int    `json:"pos"`
 }
 
 var defaultConfig = Config{

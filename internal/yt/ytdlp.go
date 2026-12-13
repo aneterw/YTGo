@@ -157,7 +157,7 @@ func getVideoInfo(ctx context.Context, videoID string, cookies map[string]string
 	if client != "" {
 		args = append(args, "--extractor-arg", "youtube:player_client="+client)
 	}
-	args = append(args, videoID)
+	args = append(args, "--", videoID)
 
 	if len(cookies) > 0 {
 		cookieFile := writeCookiesToTemp(cookies)
@@ -237,7 +237,7 @@ func GetStreamURLs(ctx context.Context, videoID string, cookies map[string]strin
 			defer removeTempFile(cookieFile)
 		}
 	}
-	args = append(args, videoID)
+	args = append(args, "--", videoID)
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	xproc.Hide(cmd)
@@ -599,7 +599,7 @@ func DownloadSubtitleFile(ctx context.Context, videoID, lang string, auto bool, 
 	if cacheDir := ytdlpCacheDir(); cacheDir != "" {
 		args = append(args, "--cache-dir", cacheDir)
 	}
-	args = append(args, videoID)
+	args = append(args, "--", videoID)
 
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 	xproc.Hide(cmd)
@@ -666,7 +666,7 @@ func DownloadSubtitleSelection(ctx context.Context, videoID string, manualLangs,
 		if cacheDir := ytdlpCacheDir(); cacheDir != "" {
 			args = append(args, "--cache-dir", cacheDir)
 		}
-		args = append(args, videoID)
+		args = append(args, "--", videoID)
 		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
 		xproc.Hide(cmd)
 		if err := cmd.Run(); err != nil {
@@ -726,7 +726,7 @@ func ClearSubtitles() (int, int64, error) {
 	count, bytes := 0, int64(0)
 	for _, e := range entries {
 		if e.IsDir() {
-			files, _ := filepath.Glob(filepath.Join(dir, e.Name(), "*.vtt"))
+			files, _ := filepath.Glob(filepath.Join(dir, e.Name(), "*"))
 			count += len(files)
 			for _, f := range files {
 				if st, err := os.Stat(f); err == nil {
@@ -755,14 +755,14 @@ func SubtitleStats() (int, int64) {
 	count, bytes := 0, int64(0)
 	for _, e := range entries {
 		if e.IsDir() {
-			files, _ := filepath.Glob(filepath.Join(dir, e.Name(), "*.vtt"))
+			files, _ := filepath.Glob(filepath.Join(dir, e.Name(), "*"))
 			count += len(files)
 			for _, f := range files {
 				if st, err := os.Stat(f); err == nil {
 					bytes += st.Size()
 				}
 			}
-		} else if strings.HasSuffix(e.Name(), ".vtt") {
+		} else {
 			count++
 			if st, err := os.Stat(filepath.Join(dir, e.Name())); err == nil {
 				bytes += st.Size()

@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +34,7 @@ type PlaybackMode int
 const (
 	PlaybackInternal PlaybackMode = iota
 	PlaybackExternalMPV
-	PlaybackShaka
+	PlaybackNative
 )
 
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -59,9 +63,14 @@ type PlayerService struct {
 	mpv             *mpv.MPV
 	currentURL      string
 	currentVideoID  string
+	currentInfo     *yt.VideoInfo
 	currentPage     int
 	originPage      string
 	playbackMode    PlaybackMode
+	// nativeOnly restricts the stream list to DASH (fMP4/WebM) formats, which
+	// the Native front end can describe in a virtual MPD. HLS playlists are
+	// unusable there.
+	nativeOnly bool
 	externalCmd     *exec.Cmd
 	// externalIdle is true when the external mpv was launched in idle mode
 	// (window open, no file loaded) so it can appear instantly; the stream is
@@ -167,21 +176,43 @@ func (p *PlayerService) ensureMPV() (*mpv.MPV, error) {
 	_ = m.SetOptionString("force-window", "yes")
 	_ = m.SetOptionString("ontop", "no")
 	_ = m.SetOptionString("title", mpvWindowTitle)
-	// Subtitle styling — mirrors the user's mpv.conf (50% translucent black box).
-	_ = m.SetOptionString("sub-font", "LXGW WenKai GB Screen")
-	_ = m.SetOptionString("sub-font-size", "44")
+	// Subtitle styling. Fixed rendering options:
 	_ = m.SetOptionFlag("sub-bold", true)
-	_ = m.SetOptionString("sub-color", "#FF60DF0C")
 	_ = m.SetOptionString("sub-border-size", "1.5")
 	_ = m.SetOptionString("sub-border-color", "#FF000000")
 	_ = m.SetOptionString("sub-border-style", "background-box")
-	_ = m.SetOptionString("sub-back-color", "#80000000")
-	_ = m.SetOptionString("sub-shadow-offset", "0")
-	_ = m.SetOptionString("sub-shadow-color", "#80000000")
-	_ = m.SetOptionString("sub-pos", "95")
 	_ = m.SetOptionString("sub-align-x", "center")
 	_ = m.SetOptionString("sub-align-y", "bottom")
 	_ = m.SetOptionString("sub-margin-y", "10")
+	_ = m.SetOptionString("sub-shadow-offset", "0")
+	// User appearance from Settings (字幕設定 → 字幕外觀); fall back to the
+	// built-in defaults when not configured. This is how our subtitle settings
+	// reach the mpv (internal + external) player.
+	ss := cfg.SubtitleStyle
+	subFont := "LXGW WenKai GB Screen"
+	subSize := "44"
+	subColor := "#FF60DF0C"
+	subAlpha := "80"
+	subPos := "95"
+	if ss.Font != "" {
+		subFont = ss.Font
+		if ss.Size > 0 {
+			subSize = strconv.Itoa(ss.Size)
+		}
+		if ss.Color != "" {
+			subColor = "#FF" + strings.ToUpper(strings.TrimPrefix(ss.Color, "#"))
+		}
+		if ss.Bg >= 0 {
+			subAlpha = fmt.Sprintf("%02X", (ss.Bg*255+50)/100)
+		}
+		subPos = strconv.Itoa(ss.Pos)
+	}
+	_ = m.SetOptionString("sub-font", subFont)
+	_ = m.SetOptionString("sub-font-size", subSize)
+	_ = m.SetOptionString("sub-color", subColor)
+	_ = m.SetOptionString("sub-back-color", "#"+subAlpha+"000000")
+	_ = m.SetOptionString("sub-shadow-color", "#"+subAlpha+"000000")
+	_ = m.SetOptionString("sub-pos", subPos)
 	if err := m.Initialize(); err != nil {
 		m.Destroy()
 		return nil, err
@@ -202,6 +233,31 @@ func (p *PlayerService) ensureMPV() (*mpv.MPV, error) {
 	go p.watchMPVEvents(m)
 	p.mpv = m
 	return m, nil
+}
+
+// destroyMPVLocked fully tears down the embedded native mpv instance and its
+// window. Unlike Stop (which keeps the idle instance for reuse), this closes
+// the HWND so it can no longer cover the Native surface. Safe to call when
+// p.mpv is nil. After this, the next internal-mode playback re-creates mpv
+// lazily via ensureMPV. Caller must hold p.playMu.
+func (p *PlayerService) destroyMPVLocked() {
+	if p.mpv != nil {
+		p.mpv.Destroy()
+		p.mpv = nil
+	}
+	// Stop the follow loop so it stops trying to reposition the (now gone) window.
+	p.embedFollowMu.Lock()
+	p.embedFollow = false
+	p.embedFollowGen++
+	p.embedFollowMu.Unlock()
+	hideMPVWindow()
+}
+
+// destroyMPV is the locking wrapper for callers that don't hold p.playMu.
+func (p *PlayerService) destroyMPV() {
+	p.playMu.Lock()
+	defer p.playMu.Unlock()
+	p.destroyMPVLocked()
 }
 
 func (p *PlayerService) watchMPVEvents(m *mpv.MPV) {
@@ -248,8 +304,8 @@ func parsePlaybackMode(s string) PlaybackMode {
 	switch s {
 	case "mpv", "vlc":
 		return PlaybackExternalMPV
-	case "shaka":
-		return PlaybackShaka
+	case "native", "shaka":
+		return PlaybackNative
 	default:
 		return PlaybackInternal
 	}
@@ -345,6 +401,7 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 
 	mode := parsePlaybackMode(cfg.PlaybackMode)
 	p.playbackMode = mode
+	log.Printf("[player] Play %s playback_mode=%q page=%d", videoID, cfg.PlaybackMode, page)
 
 	if mode == PlaybackExternalMPV {
 		// Open the mpv window instantly (idle) so it appears before the stream
@@ -355,8 +412,16 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 		} else {
 			p.externalIdle = true
 		}
+	} else if mode == PlaybackNative {
+		// Native plays in the DOM <video> inside the main WebView. The two
+		// backends are mutually exclusive: fully destroy any lingering native
+		// mpv window (idle + keep-open) so it cannot cover the Native surface.
+		p.destroyMPVLocked()
+		p.externalIdle = false
 	}
-	// For Shaka mode, we don't launch mpv - the frontend handles playback via Shaka Player
+	// Native can only describe DASH (fMP4/WebM) media in its virtual MPD;
+	// restrict the tier list to DASH formats in that mode.
+	p.nativeOnly = mode == PlaybackNative
 
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -369,6 +434,10 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 			time.Sleep(400 * time.Millisecond)
 			continue
 		}
+		// Play already holds p.playMu (locked at entry); set directly. A
+		// second Lock() here would deadlock this goroutine (Go Mutex is not
+		// reentrant), which is exactly why playback wedged across every mode.
+		p.currentInfo = info
 
 		// While the stream loads (often ~10s for yt-dlp), index the subtitle
 		// tracks (free — URLs already in the video info) and pre-fetch just the
@@ -383,7 +452,7 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 			p.subCur = ""
 			p.subFetchCh = make(map[string]chan struct{})
 			p.subMu.Unlock()
-		} else if mode == PlaybackInternal {
+		} else if mode == PlaybackInternal || mode == PlaybackNative || mode == PlaybackExternalMPV {
 			p.indexSubtitles(context.Background(), info)
 		}
 
@@ -432,25 +501,50 @@ func (p *PlayerService) Play(ctx context.Context, videoID string, aid, cid int64
 		p.streamIdx = 0
 		log.Printf("[player] stream list built in %s (%d streams)", time.Since(t0), len(sl))
 
+		// Explicit playback-selection summary so a bug can be diagnosed from the
+		// log alone: which video + audio tier was chosen and where it will play.
+		s0 := sl[0]
+		where := "DOM <video>/<audio> in the native page"
+		switch mode {
+		case PlaybackInternal:
+			where = "embedded mpv window"
+		case PlaybackExternalMPV:
+			where = "external mpv process"
+		}
+		log.Printf("[player] SELECT video=%dx%d %s (%s) audio=%s dash=%v audioMerge=%v dur=%.0fs -> %s",
+			s0.Height, s0.Width, s0.VideoCodec, s0.VideoURL, s0.AudioCodec,
+			s0.IsDASH, s0.AudioFileMerge, s0.Duration, where)
+
 		if err := p.verifyStream(ctx, attempt); err != nil {
 			lastErr = err
 			continue
 		}
-		// For Shaka mode, we don't play the stream here - the frontend handles playback
-		if mode != PlaybackShaka {
-			if err := p.playCurrentStream(ctx); err != nil {
-				lastErr = err
-				continue
-			}
+		if err := p.playCurrentStream(ctx); err != nil {
+			lastErr = err
+			continue
 		}
 		if mode == PlaybackInternal {
 			p.embedFollowMu.Lock()
 			p.uiPlayerOpen = true
 			p.embedFollowMu.Unlock()
-			// Turn the reliable ASR (original) subtitle ON by default. The user
-			// can switch languages (fetched on demand) or turn it off.
-			go p.autoEnableSubtitle(context.Background(), info)
 		}
+		// Auto subtitle for BOTH internal and external mpv: attach the ASR
+		// original first, then push the merged dual subtitle once translation
+		// completes (so the external mpv shows subtitles too). Native/Shaka
+		// uses the DOM overlay instead. Recovered so a subtitle bug can't take
+		// the whole app down.
+		if mode == PlaybackInternal || mode == PlaybackExternalMPV {
+			go func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[player] autoEnableSubtitle panic (recovered): %v", r)
+					}
+				}()
+				p.autoEnableSubtitle(context.Background(), info)
+			}()
+		}
+		log.Printf("[player] Play %s done in %s (streams=%d, idx=%d)",
+			videoID, time.Since(t0).Round(time.Millisecond), len(p.streamList), p.streamIdx)
 		return nil
 	}
 
@@ -478,17 +572,57 @@ func configCookies(cfg *config.Config) map[string]string {
 	return cookies
 }
 
+// isHLSPlaylist reports whether a format is an HLS (.m3u8) playlist or
+// another non-DASH protocol rather than a single-file DASH media (fMP4 /
+// WebM). Native's virtual MPD can only describe single-file media, so these
+// are excluded in Native mode. Note the HLS protocol is "m3u8_native" (or
+// "m3u8") while the DASH single-file formats use protocol "https"/"http".
+func isHLSPlaylist(f yt.Format) bool {
+	if strings.Contains(f.Protocol, "m3u8") {
+		return true
+	}
+	if f.Ext == "m3u8" {
+		return true
+	}
+	if strings.HasSuffix(f.URL, ".m3u8") {
+		return true
+	}
+	if strings.Contains(f.Protocol, "mhtml") {
+		return true
+	}
+	return false
+}
+
 func (p *PlayerService) buildStreamList(info *yt.VideoInfo, cfg *config.Config) ([]yt.SelectedStream, error) {
 	videoFormats := make([]yt.Format, 0)
 	audioFormats := make([]yt.Format, 0)
 	muxedFormats := make([]yt.Format, 0) // video + audio in a single file
+	// Diagnostic: log the protocol/ext distribution so we can confirm which
+	// formats are actually DASH (fMP4/WebM single-file) vs HLS playlists.
+	if p.nativeOnly {
+		protoCount := map[string]int{}
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			key := f.Protocol + "/" + f.Ext
+			protoCount[key]++
+		}
+		log.Printf("[player][native] format protocol/ext distribution: %v", protoCount)
+	}
 	for i := range info.Formats {
 		f := &info.Formats[i]
+		// Native mode can only consume single-file DASH media (fMP4 / WebM).
+		// HLS playlists (.m3u8) cannot be described in the virtual MPD, so
+		// drop them. (The IsDASH flag is unreliable: DASH formats carry
+		// protocol "http", so we exclude HLS by protocol/ext/URL instead.)
+		if p.nativeOnly && isHLSPlaylist(*f) {
+			continue
+		}
 		if f.HasVideo && f.HasAudio {
 			muxedFormats = append(muxedFormats, *f)
 		} else if f.HasVideo && !f.HasAudio {
 			videoFormats = append(videoFormats, *f)
-		} else if f.HasAudio && !f.HasVideo {
+		} else if !f.HasVideo && f.HasAudio {
+			// audio-only
 			audioFormats = append(audioFormats, *f)
 		}
 	}
@@ -1394,9 +1528,16 @@ func (p *PlayerService) buildTranslatorDualSubtitle(ctx context.Context, origPat
 				Endpoint: dlEndpoint,
 			}
 		}
-		merged, err := translate.Translate(ctx, sourceLang, targetLang, pending, msCfg)
+		merged, err := translate.Translate(ctx, sourceLang, targetLang, pending, msCfg, dlCfg)
 		if err != nil {
 			log.Printf("[player] subtitle translation partial: %v", err)
+		}
+		// translate.With returns a nil map (not an error-only result) when no
+		// service produced any translation; a later DeepL merge writes into
+		// this map, so normalize it to avoid a nil-map panic that takes the
+		// whole process down (crash.log: "assignment to entry in nil map").
+		if merged == nil {
+			merged = map[string]string{}
 		}
 		// Try DeepL as additional fallback if Microsoft also failed
 		if dlCfg.IsValid() && len(merged) < len(pending) {
@@ -1423,6 +1564,20 @@ func (p *PlayerService) buildTranslatorDualSubtitle(ctx context.Context, origPat
 		translated[i] = known[line]
 	}
 
+	// If not a single line got a translation, this isn't really a dual
+	// subtitle (just the original) — signal failure so the caller falls back
+	// to the single ASR subtitle instead of showing a fake "dual".
+	translatedCount := 0
+	for _, t := range translated {
+		if t != "" {
+			translatedCount++
+		}
+	}
+	if translatedCount == 0 {
+		log.Printf("[player] no usable translation into %s; keeping single ASR", targetLang)
+		return ""
+	}
+
 	var b strings.Builder
 	b.WriteString("WEBVTT\n\n")
 	for i, c := range cues {
@@ -1444,8 +1599,22 @@ func (p *PlayerService) buildTranslatorDualSubtitle(ctx context.Context, origPat
 	return out
 }
 
-// subAddDirect adds a subtitle .vtt file directly to mpv (no subtitle-file cache lookup).
+// subAddDirect adds a subtitle .vtt file directly to the active player.
+// Internal: via the embedded mpv object. External: forwarded to the idle mpv
+// over IPC (so external mpv also shows the subtitle we downloaded).
 func (p *PlayerService) subAddDirect(path string) {
+	if p.playbackMode == PlaybackExternalMPV {
+		if p.externalIdle && p.ipcConn != nil {
+			if err := p.sendIPC("sub-add", path, "select"); err != nil {
+				log.Printf("[player] external sub-add %s failed: %v", filepath.Base(path), err)
+				return
+			}
+			log.Printf("[player] external sub-add ok: %s", filepath.Base(path))
+		} else {
+			log.Printf("[player] external sub-add %s skipped (no idle mpv)", filepath.Base(path))
+		}
+		return
+	}
 	m, err := p.ensureMPV()
 	if err != nil {
 		log.Printf("[player] ensureMPV failed: %v", err)
@@ -1754,9 +1923,13 @@ func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
 				log.Printf("[player] forward subtitle to mpv failed: %v", err)
 				return err
 			}
+			log.Printf("[player] forwarded subtitle to external mpv: %s", filepath.Base(path))
 			p.subMu.Lock()
 			p.subCur = name
 			p.subMu.Unlock()
+		} else {
+			log.Printf("[player] SetSubtitle %s skipped: external mpv not controllable (idle=%v, ipc=%v)",
+				name, p.externalIdle, p.ipcConn != nil)
 		}
 	}
 	return nil
@@ -1837,6 +2010,7 @@ func (p *PlayerService) downloadSubtitleFile(ctx context.Context, name string) s
 				p.subMu.Lock()
 				p.subFiles[name] = w
 				p.subMu.Unlock()
+				log.Printf("[player] subtitle %s downloaded (timedtext) -> %s", name, w)
 				return w
 			}
 		} else if strings.HasPrefix(v, "#EXTM3U") {
@@ -1847,6 +2021,7 @@ func (p *PlayerService) downloadSubtitleFile(ctx context.Context, name string) s
 		p.subMu.Lock()
 		p.subFiles[name] = d
 		p.subMu.Unlock()
+		log.Printf("[player] subtitle %s downloaded (yt-dlp) -> %s", name, d)
 		return d
 	}
 	log.Printf("[player] subtitle %s unavailable", name)
@@ -2004,6 +2179,11 @@ func (p *PlayerService) Stop(ctx context.Context) error {
 		time.AfterFunc(300*time.Millisecond, hideMPVWindow)
 	case PlaybackExternalMPV:
 		p.shutdownExternal()
+	case PlaybackNative:
+		// Native uses the DOM <video>; ensure the native mpv window (if any
+		// leftover from an internal-mode session) is fully destroyed so it
+		// never lingers on screen behind/over the Native surface.
+		p.destroyMPVLocked()
 	}
 	return nil
 }
@@ -2020,9 +2200,396 @@ func (p *PlayerService) GetPlaybackMode(ctx context.Context) (string, error) {
 	switch p.playbackMode {
 	case PlaybackExternalMPV:
 		return "mpv", nil
+	case PlaybackNative:
+		return "native", nil
 	default:
 		return "internal", nil
 	}
+}
+
+type CurrentStreamURLs struct {
+	VideoURL      string  `json:"video_url"`
+	AudioURL      string  `json:"audio_url"`
+	IsDASH        bool    `json:"is_dash"`
+	VideoCodec    string  `json:"video_codec"`
+	AudioCodec    string  `json:"audio_codec"`
+	VideoMimeType string  `json:"video_mime"`
+	AudioMimeType string  `json:"audio_mime"`
+	Duration      float64 `json:"duration"`
+	Title         string  `json:"title"`
+}
+
+func (p *PlayerService) GetCurrentStreamURLs(ctx context.Context) (*CurrentStreamURLs, error) {
+	p.playMu.Lock()
+	defer p.playMu.Unlock()
+	if p.streamIdx >= len(p.streamList) || p.streamIdx < 0 {
+		return nil, fmt.Errorf("no current stream")
+	}
+	s := p.streamList[p.streamIdx]
+	// Pass the codec descriptor through verbatim (e.g. "avc1.640028",
+	// "vp09...", "av01...", "opus"); the front end writes it straight into
+	// the DASH MPD. Only the container mime is derived here.
+	vc := strings.ToLower(s.VideoCodec)
+	am := "audio/mp4"
+	an := strings.ToLower(s.AudioCodec)
+	if strings.Contains(an, "opus") || strings.Contains(an, "vorbis") || an == "webm" {
+		am = "audio/webm"
+	}
+	vm := "video/mp4"
+	if strings.HasPrefix(vc, "vp") || strings.Contains(vc, "av01") || strings.Contains(vc, "av1") || vc == "webm" {
+		vm = "video/webm"
+	}
+	return &CurrentStreamURLs{
+		VideoURL:      s.VideoURL,
+		AudioURL:      s.AudioURL,
+		IsDASH:        s.IsDASH,
+		VideoCodec:    s.VideoCodec,
+		AudioCodec:    s.AudioCodec,
+		VideoMimeType: vm,
+		AudioMimeType: am,
+		Duration:      s.Duration,
+		Title:         s.Title,
+	}, nil
+}
+
+// OpenNativePage navigates the whole WebView to the dedicated Native player
+// page (option 1: a separate carrier, not the in-page DOM video). The
+// embedded libmpv surface is never opened in this mode; the main UI is left
+// and the video plays in /ui/native.html.
+func (p *PlayerService) OpenNativePage(ctx context.Context, videoID string) error {
+	if p.page == nil {
+		return fmt.Errorf("web page not ready")
+	}
+	// Make sure any lingering native mpv window is gone so it can't cover
+	// or fight the Native surface.
+	p.destroyMPV()
+	return p.page.LoadURL("/ui/native.html?id=" + url.QueryEscape(videoID))
+}
+
+// CloseNativePage navigates back to the main UI from the dedicated Native page.
+func (p *PlayerService) CloseNativePage(ctx context.Context) error {
+	if p.page == nil {
+		return fmt.Errorf("web page not ready")
+	}
+	return p.page.LoadURL("/ui/index.html")
+}
+
+// LogNative appends a front-end diagnostic line to native.log. The WebView has
+// no visible console, so this is how we surface the generated MPD, stream
+// URLs, codecs, and Native error details for post-mortem.
+func (p *PlayerService) LogNative(ctx context.Context, msg string) error {
+	Logf("native.log", "%s", msg)
+	return nil
+}
+
+var (
+	sysFontsMu    sync.Mutex
+	sysFontsCache []string
+)
+
+// GetSystemFonts returns the family names of fonts installed on this machine
+// (from the Windows Fonts folder), for a Word-like font picker. Cached after
+// the first read.
+func (p *PlayerService) GetSystemFonts(ctx context.Context) ([]string, error) {
+	sysFontsMu.Lock()
+	if sysFontsCache != nil {
+		sysFontsMu.Unlock()
+		return sysFontsCache, nil
+	}
+	sysFontsMu.Unlock()
+
+	// Prefer the OS's localized font-family names (Word/Excel-style, e.g.
+	// 新細明體 / 微軟正黑體) via DirectWrite; fall back to scanning the Fonts
+	// folder by file name when that yields nothing.
+	out := directWriteFonts()
+	if len(out) == 0 {
+		out = enumerateFontFiles()
+	}
+	sysFontsMu.Lock()
+	sysFontsCache = out
+	sysFontsMu.Unlock()
+	return out, nil
+}
+
+// enumerateFontFiles lists font family names by scanning the Windows Fonts
+// folder file names — the non-localized fallback when DirectWrite is
+// unavailable.
+func enumerateFontFiles() []string {
+	var dirs []string
+	if w := os.Getenv("WINDIR"); w != "" {
+		dirs = []string{filepath.Join(w, "Fonts")}
+	} else {
+		dirs = []string{`C:\Windows\Fonts`, `/usr/share/fonts`}
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(e.Name()))
+			if ext != ".ttf" && ext != ".otf" && ext != ".ttc" {
+				continue
+			}
+			name := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+			name = strings.ReplaceAll(name, "_", " ")
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// mediaMime picks the DASH container mime type from a codec descriptor.
+func mediaMime(codec string, isVideo bool) string {
+	n := strings.ToLower(codec)
+	if isVideo {
+		if strings.HasPrefix(n, "vp") || strings.Contains(n, "av01") || strings.Contains(n, "av1") || n == "webm" {
+			return "video/webm"
+		}
+		return "video/mp4"
+	}
+	if strings.Contains(n, "opus") || strings.Contains(n, "vorbis") || n == "webm" {
+		return "audio/webm"
+	}
+	return "audio/mp4"
+}
+
+// NativeMediaURLs are same-origin media-proxy URLs for the dedicated Native
+// page, plus the codec/mime/duration the front end writes into its virtual
+// MPD. The proxy (mygo://localhost/media/stream/N) streams the current
+// stream's video/audio from YouTube with Range support, so Native's DASH
+// fetches stay same-origin and never hit googlevideo's CORS wall.
+type NativeMediaURLs struct {
+	VideoURL   string  `json:"video_url"`
+	AudioURL   string  `json:"audio_url"`
+	VideoCodec string  `json:"video_codec"`
+	AudioCodec string  `json:"audio_codec"`
+	VideoMime  string  `json:"video_mime"`
+	AudioMime  string  `json:"audio_mime"`
+	Duration   float64 `json:"duration"`
+	Title      string  `json:"title"`
+}
+
+// GetNativeMediaURLs returns the same-origin proxy URLs (mygo://localhost/
+// media/stream/{1,2}) for the current stream, plus the metadata Native needs
+// to build a valid MPD. Call after Play has resolved the stream list.
+func (p *PlayerService) GetNativeMediaURLs(ctx context.Context) (*NativeMediaURLs, error) {
+	p.playMu.Lock()
+	defer p.playMu.Unlock()
+	if p.streamIdx < 0 || p.streamIdx >= len(p.streamList) {
+		return nil, fmt.Errorf("no current stream")
+	}
+	s := p.streamList[p.streamIdx]
+	const base = "mygo://localhost"
+	au := ""
+	if s.AudioURL != "" {
+		au = base + "/media/stream/2"
+	}
+	return &NativeMediaURLs{
+		VideoURL:   base + "/media/stream/1",
+		AudioURL:   au,
+		VideoCodec: s.VideoCodec,
+		AudioCodec: s.AudioCodec,
+		VideoMime:  mediaMime(s.VideoCodec, true),
+		AudioMime:  mediaMime(s.AudioCodec, false),
+		Duration:   s.Duration,
+		Title:      s.Title,
+	}, nil
+}
+
+// GetSubtitleVTT returns the WebVTT text for a subtitle track (identified by
+// its Language key, e.g. "a:en" / "m:zh-Hant" as returned by ListSubtitles).
+// It downloads/caches the file on demand (deduped via subFetchCh) so the
+// dedicated web player can build a same-origin <track> blob URL. Returns ""
+// when the track cannot be fetched.
+func (p *PlayerService) GetSubtitleVTT(ctx context.Context, name string) (string, error) {
+	p.subMu.Lock()
+	track, ok := p.subtitleByName(name)
+	p.subMu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("unknown subtitle %q", name)
+	}
+	path := p.subtitleFilePath(ctx, track.Language)
+	if path == "" {
+		return "", fmt.Errorf("subtitle %q not available", name)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read subtitle: %w", err)
+	}
+	return string(b), nil
+}
+
+// buildDualVTTText returns the merged dual-subtitle WebVTT text for info:
+// the ASR original stacked two lines with a translation into
+// cfg.DualTargetLang (LLM/MS/DeepL translator preferred, tlang fallback) —
+// the same stacked result the internal mpv player builds. It returns "" when
+// a translation into the target language cannot be produced.
+func (p *PlayerService) buildDualVTTText(ctx context.Context, info *yt.VideoInfo) string {
+	cfg, _ := config.Load()
+	targetLang := cfg.DualTargetLang
+	if targetLang == "" {
+		targetLang = "en"
+	}
+	origPath, asrLang, err := p.getASRSource(ctx, info)
+	if err != nil {
+		log.Printf("[player] dual: %v", err)
+		return ""
+	}
+	if sameLanguage(targetLang, asrLang) {
+		return ""
+	}
+	// Preferred: translator (LLM/Microsoft/DeepL) merged file.
+	if path := p.buildTranslatorDualSubtitle(ctx, origPath, asrLang, targetLang); path != "" {
+		if b, rerr := os.ReadFile(path); rerr == nil {
+			return string(b)
+		}
+	}
+	// Fallback: YouTube's own &tlang= translation, merged.
+	var asrTrack *yt.Subtitle
+	if list := info.AutomaticCaptions[asrLang]; list != nil {
+		for i := range list {
+			if strings.Contains(strings.ToLower(list[i].Ext), "vtt") {
+				asrTrack = &list[i]
+				break
+			}
+		}
+	}
+	if asrTrack != nil {
+		if transPath, terr := p.getTranslationViaTlang(ctx, asrTrack, targetLang); terr == nil {
+			if merged := p.buildDualSubtitle(origPath, transPath, asrLang, targetLang); merged != "" {
+				if b, rerr := os.ReadFile(merged); rerr == nil {
+					return string(b)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// GetDualSubtitleVTT returns the merged dual (original + translation stacked
+// on two lines) WebVTT text for the current video, or "" when a translation
+// into the target language is unavailable so the front end stays on a single
+// track. Used by the native player's "dual subtitle" option.
+func (p *PlayerService) GetDualSubtitleVTT(ctx context.Context) (string, error) {
+	p.playMu.Lock()
+	info := p.currentInfo
+	p.playMu.Unlock()
+	if info == nil {
+		return "", fmt.Errorf("no current video")
+	}
+	return p.buildDualVTTText(ctx, info), nil
+}
+
+// AppSchemeHandler returns an http.Handler that serves the whole mygo://
+// scheme: the embedded front-end FS for static assets, and a same-origin
+// media proxy under /media/stream/ that streams the current stream's
+// video/audio from YouTube with Range support (so Native's DASH segment
+// fetches don't get CORS-blocked by googlevideo). Registered via
+// mygo.Protocol.Handle("mygo", h).
+func (p *PlayerService) AppSchemeHandler(fsys fs.FS) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/")
+		if strings.HasPrefix(path, "media/") {
+			p.serveMediaStream(w, r, path)
+			return
+		}
+		p.serveStatic(w, r, fsys, path)
+	})
+}
+
+// serveStatic serves the embedded front-end files. http.ServeContent gives
+// us correct Content-Type (by extension) and Range support for free.
+func (p *PlayerService) serveStatic(w http.ResponseWriter, r *http.Request, fsys fs.FS, path string) {
+	path = strings.Trim(path, "/")
+	if f, err := fsys.Open(path); err == nil {
+		defer f.Close()
+		if rs, ok := f.(io.ReadSeeker); ok {
+			http.ServeContent(w, r, path, time.Time{}, rs)
+			return
+		}
+		io.Copy(w, f)
+		return
+	}
+	// SPA fallback: an unknown extension-less route serves the index page.
+	if !strings.Contains(path, ".") {
+		if idx, err := fsys.Open("ui/index.html"); err == nil {
+			defer idx.Close()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			io.Copy(w, idx)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+// serveMediaStream proxies the current stream's video (index 1) or audio
+// (index 2) from YouTube, honoring the requested Range header, and replies
+// with the upstream status (200/206) + Content-Range/Length/Type so Native
+// can stream the media same-origin.
+func (p *PlayerService) serveMediaStream(w http.ResponseWriter, r *http.Request, path string) {
+	// path is "media/stream/1" or "media/stream/2"
+	parts := strings.Split(strings.TrimPrefix(path, "media/"), "/")
+	var kind string
+	if len(parts) >= 2 && parts[0] == "stream" {
+		kind = parts[1]
+	}
+	p.playMu.Lock()
+	var target, mime string
+	if p.streamIdx >= 0 && p.streamIdx < len(p.streamList) {
+		s := p.streamList[p.streamIdx]
+		switch kind {
+		case "1":
+			target, mime = s.VideoURL, mediaMime(s.VideoCodec, true)
+		case "2":
+			target, mime = s.AudioURL, mediaMime(s.AudioCodec, false)
+		}
+	}
+	p.playMu.Unlock()
+	if target == "" {
+		Logf("native.log", "PROXY /media/stream/%s -> 404 (no stream loaded)", kind)
+		http.Error(w, "no media stream", http.StatusNotFound)
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+	if err != nil {
+		http.Error(w, "bad upstream url: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if rng := r.Header.Get("Range"); rng != "" {
+		req.Header.Set("Range", rng)
+	}
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Referer", youtubeReferer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		Logf("native.log", "PROXY /media/stream/%s upstream ERR: %v", kind, err)
+		http.Error(w, "upstream fetch failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	Logf("native.log", "PROXY /media/stream/%s -> %d range=%q ct=%s", kind, resp.StatusCode, r.Header.Get("Range"), mime)
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		w.Header().Set("Content-Range", cr)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	}
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
 }
 
 func (p *PlayerService) SetPlaybackModeString(ctx context.Context, mode string) error {
@@ -2042,42 +2609,9 @@ func (p *PlayerService) GetVideoInfo(ctx context.Context, videoID string) (*yt.V
 	return yt.GetVideoInfo(ctx, videoID, nil)
 }
 
-func (p *PlayerService) GetPlayURL(ctx context.Context, videoID string, cid int64) (interface{}, error) {
+func (p *PlayerService) GetPlayURL(ctx context.Context, videoID string, cid int64) (*yt.VideoInfo, error) {
 	cfg, _ := config.Load()
-	info, err := yt.GetVideoInfo(ctx, videoID, configCookies(cfg))
-	if err != nil {
-		return nil, err
-	}
-	
-	// Select the best stream for Shaka Player
-	stream, err := yt.SelectStream(info, cfg.PreferQuality, cfg.PreferCodec)
-	if err != nil {
-		return info, nil // Return info even if stream selection fails
-	}
-	
-	// Create a wrapper with stream URLs for Shaka Player
-	type PlayURLResponse struct {
-		*yt.VideoInfo
-		VideoURL   string `json:"video_url"`
-		AudioURL   string `json:"audio_url"`
-		SubtitleURL string `json:"subtitle_url"`
-	}
-	
-	resp := &PlayURLResponse{
-		VideoInfo:  info,
-		VideoURL:   stream.VideoURL,
-		AudioURL:   stream.AudioURL,
-		SubtitleURL: "",
-	}
-	
-	// Add subtitle URL if available
-	if p.subCur != "" {
-		if path, ok := p.subFiles[p.subCur]; ok {
-			resp.SubtitleURL = path
-		}
-	}
-	
-	return resp, nil
+	return yt.GetVideoInfo(ctx, videoID, configCookies(cfg))
 }
 
 func (p *PlayerService) SelectStream(ctx context.Context, data *yt.VideoInfo) (*yt.SelectedStream, error) {

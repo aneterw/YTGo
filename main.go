@@ -18,6 +18,8 @@ import (
 
 //go:embed ui/index.html
 //go:embed ui/app.js
+//go:embed ui/native.html
+//go:embed ui/native.js
 //go:embed ui/vendor/*.js
 //go:embed ui/icon.png
 //go:embed internal/i18n/*.json
@@ -76,6 +78,17 @@ func main() {
 	} else {
 		mygo.Bind(playerSvc)
 		defer playerSvc.Close()
+		// Take over the mygo:// scheme so the app can serve a same-origin
+		// media proxy (mygo://localhost/media/stream/N) that streams the
+		// current stream's video/audio from YouTube with Range support.
+		// Shaka's DASH fetches then stay same-origin and dodge googlevideo's
+		// CORS. Also serves the embedded front-end files for all other paths.
+		// Must be registered before any window is created.
+		if herr := mygo.Protocol.Handle("mygo", playerSvc.AppSchemeHandler(frontend)); herr != nil {
+			log.Printf("Warning: failed to register mygo scheme handler: %v", herr)
+		} else {
+			log.Printf("mygo scheme handler registered (static + /media/ proxy)")
+		}
 	}
 
 	mygo.App.WhenReady(func() {

@@ -197,5 +197,5 @@
   "settings.deepl_key": "API Key",
   "settings.deepl_endpoint": "端点",
   "settings.deepl_endpoint_desc": "免费版预设 api-free.deepl.com，付费版用 api.deepl.com",
-  "playback_mode.shaka": "Shaka Player (Web)"
+  "playback_mode.native": "原生媒体"
 }

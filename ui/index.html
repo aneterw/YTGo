@@ -663,7 +663,7 @@
               <div class="setting-control">
                 <select class="setting-select" id="playbackMode">
                   <option value="internal" data-i18n="playback_mode.internal">內建播放器</option>
-                  <option value="shaka" data-i18n="playback_mode.shaka">Shaka Player</option>
+                  <option value="native" data-i18n="playback_mode.native">原生媒體</option>
                   <option value="mpv" data-i18n="playback_mode.mpv">外部 mpv</option>
                 </select>
               </div>
@@ -1029,6 +1029,55 @@
                 </select>
               </div>
             </div>
+            <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border);font-size:12px;color:var(--fg-muted);">字幕外觀（原生媒體播放器）</div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">字體</span>
+                <span class="setting-label-desc">原生媒體播放器的字幕字體</span>
+              </div>
+              <div class="setting-control">
+                <select class="setting-select" id="subStyleFont"></select>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">大小（px）</span>
+                <span class="setting-label-desc">字幕字號（預設 40）</span>
+              </div>
+              <div class="setting-control">
+                <input type="range" id="subStyleSize" min="16" max="96" step="2" value="40" style="width:200px;accent-color:var(--accent);">
+                <span id="subStyleSizeVal" style="font-size:12px;color:var(--fg-muted);min-width:42px;">40px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">位置（%）</span>
+                <span class="setting-label-desc">0=底、100=頂</span>
+              </div>
+              <div class="setting-control">
+                <input type="range" id="subStylePos" min="0" max="100" value="0" style="width:200px;accent-color:var(--accent);">
+                <span id="subStylePosVal" style="font-size:12px;color:var(--fg-muted);min-width:42px;">0%</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">顏色</span>
+                <span class="setting-label-desc">字幕文字顏色</span>
+              </div>
+              <div class="setting-control">
+                <input type="color" id="subStyleColor" value="#ffffff" style="width:44px;height:30px;border:1px solid var(--border);border-radius:4px;background:var(--bg-tertiary);cursor:pointer;padding:0;">
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title">背景（%）</span>
+                <span class="setting-label-desc">字幕黑底透明度（預設 55）</span>
+              </div>
+              <div class="setting-control">
+                <input type="range" id="subStyleBg" min="0" max="100" step="5" value="55" style="width:200px;accent-color:var(--accent);">
+                <span id="subStyleBgVal" style="font-size:12px;color:var(--fg-muted);min-width:42px;">55%</span>
+              </div>
+            </div>
           </div>
 
           <div class="settings-section" data-panel="translation">
@@ -1193,9 +1242,7 @@
           </button>
         </div>
       </header>
-      <div class="player-video" id="playerVideo">
-        <video id="shakaVideo" autoplay playsinline webkit-playsinline></video>
-      </div>
+      <div class="player-video" id="playerVideo"></div>
       <footer class="player-bottom" id="playerBottom">
         <div class="player-progress" id="playerProgress">
           <div class="player-progress-fill" id="playerProgressFill"></div>

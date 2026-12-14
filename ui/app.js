@@ -1183,7 +1183,7 @@ function renderMarkdown(md) {
   const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
   for (const raw of lines) {
     if (/^```/.test(raw.trim())) {
-      if (!fence) { closeList(); out.push('<pre class="summary-diagram"><code'); fence = true; }
+      if (!fence) { closeList(); out.push('<pre class="summary-diagram"><code>'); fence = true; }
       else { out.push('</code></pre>'); fence = false; }
       continue;
     }

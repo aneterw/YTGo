@@ -1162,6 +1162,42 @@ function speakSummary() {
     });
 }
 
+// toTree converts an indented markdown list (as emitted by the LLM inside the
+// content-structure fence) into a box-drawing tree (├─ / └─ / │) so it reads as
+// a real tree diagram rather than a flat bullet list.
+function toTree(lines) {
+  const items = [];
+  for (const raw of lines) {
+    const m = raw.match(/^(\s*)[-*]\s+(.*)$/);
+    const text = m ? m[2].trim() : raw.trim();
+    if (!text) continue;
+    items.push({ depth: Math.floor((m ? m[1].length : 0) / 2), text });
+  }
+  if (!items.length) return [];
+  const out = [];
+  items.forEach((it, i) => {
+    let prefix = '';
+    for (let d = 0; d < it.depth; d++) {
+      let hasNext = false;
+      for (let j = i + 1; j < items.length; j++) {
+        if (items[j].depth === d) { hasNext = true; break; }
+        if (items[j].depth < d) break;
+      }
+      prefix += hasNext ? '│  ' : '   ';
+    }
+    if (it.depth > 0) {
+      let isLast = true;
+      for (let j = i + 1; j < items.length; j++) {
+        if (items[j].depth === it.depth) { isLast = false; break; }
+        if (items[j].depth < it.depth) break;
+      }
+      prefix += isLast ? '└─ ' : '├─ ';
+    }
+    out.push(prefix + it.text);
+  });
+  return out;
+}
+
 // renderMarkdown converts the small markdown subset the LLM summary uses
 // (headings, fenced code, lists, blockquotes, emphasis) to safe HTML.
 function renderMarkdown(md) {
@@ -1180,14 +1216,15 @@ function renderMarkdown(md) {
   const out = [];
   let list = null; // 'ul' | 'ol'
   let fence = false;
+  let diagram = [];
   const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
   for (const raw of lines) {
     if (/^```/.test(raw.trim())) {
-      if (!fence) { closeList(); out.push('<pre class="summary-diagram"><code>'); fence = true; }
-      else { out.push('</code></pre>'); fence = false; }
+      if (!fence) { closeList(); out.push('<pre class="summary-diagram"><code>'); diagram = []; fence = true; }
+      else { for (const line of toTree(diagram)) out.push(esc(line)); out.push('</code></pre>'); fence = false; }
       continue;
     }
-    if (fence) { out.push(esc(raw)); continue; }
+    if (fence) { diagram.push(raw); continue; }
     const t = raw.trim();
     if (/^###\s/.test(t)) { closeList(); out.push(`<h3>${inline(t.slice(4))}</h3>`); continue; }
     if (/^##\s/.test(t)) { closeList(); out.push(`<h2>${inline(t.slice(3))}</h2>`); continue; }

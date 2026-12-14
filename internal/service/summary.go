@@ -146,7 +146,10 @@ func (SummaryService) Summarize(ctx context.Context, req SummaryRequest) (Summar
 	}
 	transcript := b.String()
 	log.Printf("[summary] 字幕清洗: %d cues -> %d 行（去掉連續重複）", len(cues), strings.Count(transcript, "\n"))
-	const maxTranscript = 48000
+	// len() 算的是 bytes；中文一字約 3 bytes。原本 48000 bytes 只約 1.6 萬字，
+	// 1 小時影片的逐字稿（清洗去重後約 5 萬 bytes）就會被截斷，導致模型誤以為
+	// 字幕在牛肉麵場景就結束。提高到 200000 bytes（約 6.6 萬字，涵蓋數小時影片）。
+	const maxTranscript = 200000
 	if len(transcript) > maxTranscript {
 		transcript = transcript[:maxTranscript] + "\n…（字幕過長，僅截取前面部分，請在總結中說明）"
 	}

@@ -56,19 +56,19 @@ func comCall(obj uintptr, idx int, args ...uintptr) uintptr {
 	return r
 }
 
-// dwLocalizedName returns the localized family name for the user's locale
-// (falling back to en-US, then the first name), or "" on any error.
+// dwLocalizedName returns the en-US family name (the GDI name mpv uses on
+// Windows to locate fonts). Falls back to the user's locale, then index 0.
+// Using en-US ensures the stored name matches what mpv's GDI lookup expects,
+// so fonts like 微軟正黑體 are stored as "Microsoft JhengHei" and LXGW
+// families keep their registry names.
 func dwLocalizedName(names, localePtr uintptr) string {
 	var idx uint32
 	var exists int32
-	comCall(names, 4, localePtr, uintptr(unsafe.Pointer(&idx)), uintptr(unsafe.Pointer(&exists)))
+	enw, _ := syscall.UTF16PtrFromString("en-US")
+	comCall(names, 4, uintptr(unsafe.Pointer(enw)), uintptr(unsafe.Pointer(&idx)), uintptr(unsafe.Pointer(&exists)))
 	if exists == 0 {
-		enw, _ := syscall.UTF16PtrFromString("en-US")
-		var enIdx, enExists uint32
-		comCall(names, 4, uintptr(unsafe.Pointer(enw)), uintptr(unsafe.Pointer(&enIdx)), uintptr(unsafe.Pointer(&enExists)))
-		if enExists != 0 {
-			idx = enIdx
-		} else {
+		comCall(names, 4, localePtr, uintptr(unsafe.Pointer(&idx)), uintptr(unsafe.Pointer(&exists)))
+		if exists == 0 {
 			idx = 0
 		}
 	}
@@ -76,12 +76,15 @@ func dwLocalizedName(names, localePtr uintptr) string {
 	if hr := comCall(names, 7, uintptr(idx), uintptr(unsafe.Pointer(&slen))); hr != 0 {
 		return ""
 	}
-	buf := make([]uint16, slen+1)
-	comCall(names, 8, uintptr(idx), uintptr(unsafe.Pointer(&buf[0])), uintptr(slen))
 	if slen == 0 {
 		return ""
 	}
-	return syscall.UTF16ToString(buf[:slen])
+	// slen 是 GetLocaleNameAt 回報的名稱長度（可能含 null terminator 計數）。
+	// 多分一個 slot，容量傳 slen+1，用 UTF16ToString 自動找 null 截止，
+	// 避免最後一個字元被吃掉（例如 "LXGW Screen" 變成 "LXGW Scree"）。
+	buf := make([]uint16, slen+1)
+	comCall(names, 8, uintptr(idx), uintptr(unsafe.Pointer(&buf[0])), uintptr(slen+1))
+	return syscall.UTF16ToString(buf)
 }
 
 // directWriteFonts lists installed font-family localized names. Returns an
@@ -131,6 +134,12 @@ func directWriteFonts() []string {
 		comRelease(names)
 		comRelease(family)
 		if name == "" || strings.HasPrefix(name, "@") {
+			continue
+		}
+		// 去掉前面可能的「永」字前綴（DirectWrite 有時會在字體名前帶
+		// 非字母字符，例如「永」字，導致 mpv 無法識別該字體）
+		name = strings.TrimPrefix(name, "永")
+		if name == "" {
 			continue
 		}
 		out = append(out, name)

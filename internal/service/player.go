@@ -43,6 +43,12 @@ const youtubeReferer = "https://www.youtube.com"
 // sameLanguage reports whether two language codes refer to the same language
 // for dual-subtitle purposes. Chinese variants (zh-Hans, zh-Hant, zh-TW, zh-CN, zh)
 // are all treated as "Chinese" so we don't produce a redundant second track.
+// isTraditional reports whether a language tag targets a Traditional Chinese variant.
+func isTraditional(lang string) bool {
+	l := strings.ToLower(lang)
+	return strings.Contains(l, "hant") || strings.Contains(l, "zh-tw") || strings.Contains(l, "zh-hk") || l == "zh"
+}
+
 func sameLanguage(a, b string) bool {
 	if a == b {
 		return true
@@ -185,37 +191,71 @@ func (p *PlayerService) ensureMPV() (*mpv.MPV, error) {
 	_ = m.SetOptionString("sub-align-y", "bottom")
 	_ = m.SetOptionString("sub-margin-y", "10")
 	_ = m.SetOptionString("sub-shadow-offset", "0")
-	// User appearance from Settings (字幕設定 → 字幕外觀); fall back to the
-	// built-in defaults when not configured. This is how our subtitle settings
-	// reach the mpv (internal + external) player.
+	// User appearance from Settings (字幕設定 → 字幕外觀). This reaches the
+	// EMBEDDED mpv only — the external mpv is driven by the user's own
+	// mpv.conf, so we don't push these onto it. Fall back to sane defaults
+	// when a field is unset.
+	//
+	// Position: our settings "pos" is 0=bottom..100=top (same as the native CSS
+	// overlay), but mpv's sub-pos is 0=top..100=bottom, so we invert it.
 	ss := cfg.SubtitleStyle
-	subFont := "LXGW WenKai GB Screen"
-	subSize := "44"
-	subColor := "#FF60DF0C"
-	subAlpha := "80"
-	subPos := "95"
+	subFont := "Microsoft JhengHei"
+	subSize := "1.0" // mpv sub-font-size is a multiplier of its default (1.0 = normal)
+	subColor := "#FFFFFF"
+	subAlpha := "8C" // ~55% background (matches the native default)
+	subPos := ""    // empty → keep sub-align-y=bottom (line above); only override when pos>0
 	if ss.Font != "" {
-		subFont = ss.Font
-		if ss.Size > 0 {
-			subSize = strconv.Itoa(ss.Size)
+		// 字體名含 ? 或連續亂碼時視為損毀（DirectWrite 本地化名寫進 JSON 後
+		// 編碼異常），fallback 到微軟正黑體，避免 mpv 找不到字體而顯示極小黑點。
+		if strings.Contains(ss.Font, "?") {
+			log.Printf("[player] subtitle font %q looks corrupted (contains ?); falling back to %q", ss.Font, subFont)
+		} else {
+			subFont = ss.Font
 		}
-		if ss.Color != "" {
-			subColor = "#FF" + strings.ToUpper(strings.TrimPrefix(ss.Color, "#"))
-		}
-		if ss.Bg >= 0 {
-			subAlpha = fmt.Sprintf("%02X", (ss.Bg*255+50)/100)
-		}
-		subPos = strconv.Itoa(ss.Pos)
 	}
+	if ss.Size > 0 {
+		// Use the px value directly as the mpv multiplier; mpv's base sub
+		// font is ~1px so 40 → 40x gives a readable size at 1080p.
+		subSize = fmt.Sprintf("%.2f", float64(ss.Size))
+	}
+	if ss.Color != "" {
+		subColor = "#FF" + strings.ToUpper(strings.TrimPrefix(ss.Color, "#"))
+	}
+	if ss.Bg >= 0 {
+		subAlpha = fmt.Sprintf("%02X", (ss.Bg*255+50)/100)
+	}
+	if ss.Pos > 0 {
+		subPos = strconv.Itoa(100 - ss.Pos) // invert: our 0=bottom → mpv bottom
+	}
+	// Set subtitle options via mpv_set_option_string (pre-init) so they are
+	// available when mpv_initialize runs. Some builds reset these during init,
+	// so we re-apply them via the "set" command right after Initialize below.
 	_ = m.SetOptionString("sub-font", subFont)
 	_ = m.SetOptionString("sub-font-size", subSize)
 	_ = m.SetOptionString("sub-color", subColor)
 	_ = m.SetOptionString("sub-back-color", "#"+subAlpha+"000000")
 	_ = m.SetOptionString("sub-shadow-color", "#"+subAlpha+"000000")
-	_ = m.SetOptionString("sub-pos", subPos)
+	if subPos != "" {
+		_ = m.SetOptionString("sub-pos", subPos)
+	}
+	// Diagnostic: what we actually ask mpv to render with, so a "font won't
+	// change" report can be cross-checked against whether mpv found that font.
+	log.Printf("[player] mpv subtitle style -> sub-font=%q sub-font-size=%s sub-color=%s sub-back-color=#%s000000 sub-pos=%q",
+		subFont, subSize, subColor, subAlpha, subPos)
 	if err := m.Initialize(); err != nil {
 		m.Destroy()
 		return nil, err
+	}
+	// Re-apply subtitle options post-init: mpv may reset sub-* values to
+	// defaults during mpv_initialize. YTDual (Rust) sets them after init,
+	// which is why it doesn't have this problem.
+	_ = m.Command("set", "sub-font", subFont)
+	_ = m.Command("set", "sub-font-size", subSize)
+	_ = m.Command("set", "sub-color", subColor)
+	_ = m.Command("set", "sub-back-color", "#"+subAlpha+"000000")
+	_ = m.Command("set", "sub-shadow-color", "#"+subAlpha+"000000")
+	if subPos != "" {
+		_ = m.Command("set", "sub-pos", subPos)
 	}
 	_ = m.Command("keybind", "MBTN_LEFT_DBL", "ignore")
 	_ = m.Command("keybind", "ESC", "script-message ytgo-escape")
@@ -1076,8 +1116,43 @@ func (p *PlayerService) feedExternalStream(stream yt.SelectedStream) error {
 	if err := p.sendIPC("loadfile", stream.VideoURL, "replace"); err != nil {
 		return err
 	}
+	// 讓 mpv 先把影片就緒再載入音訊，避免 audio-add 時 mpv 還在初始化
+	time.Sleep(500 * time.Millisecond)
 	if stream.IsDASH && stream.AudioURL != "" {
-		_ = p.sendIPC("audio-add", stream.AudioURL, "select")
+		// 依序嘗試 AudioBackup，直到某一個成功為止；全失敗才回傳 error
+		// 讓上層 fallback 到 playExternal（用 --audio-file 啟動參數，較可靠）。
+		audios := []string{stream.AudioURL}
+		audios = append(audios, stream.AudioBackup...)
+		var lastErr error
+		for i, au := range audios {
+			if au == "" {
+				continue
+			}
+			if i == 0 {
+				if err := p.sendIPC("audio-add", au, "select"); err == nil {
+					if au != stream.AudioURL {
+						log.Printf("[player] audio-add fallback: switched to backup %d (primary failed or was empty)", i)
+					}
+					lastErr = nil
+					break
+				} else {
+					lastErr = err
+					log.Printf("[player] audio-add %d/%d failed: %v", i+1, len(audios), err)
+				}
+			} else {
+				if err := p.sendIPC("audio-add", au, "select"); err == nil {
+					log.Printf("[player] audio-add backup %d/%d ok", i+1, len(audios))
+					lastErr = nil
+					break
+				} else {
+					lastErr = err
+					log.Printf("[player] audio-add backup %d/%d failed: %v", i+1, len(audios), err)
+				}
+			}
+		}
+		if lastErr != nil {
+			return fmt.Errorf("audio-add all failed: %w", lastErr)
+		}
 	}
 	_ = p.sendIPC("set", "mute", "no")
 	return nil
@@ -1564,6 +1639,15 @@ func (p *PlayerService) buildTranslatorDualSubtitle(ctx context.Context, origPat
 		translated[i] = known[line]
 	}
 
+	// 如果目标语言是繁体中文，把简体翻译结果转成繁体。
+	if isTraditional(targetLang) {
+		for i := range translated {
+			if translated[i] != "" {
+				translated[i] = translate.SimplifiedToTraditional(translated[i])
+			}
+		}
+	}
+
 	// If not a single line got a translation, this isn't really a dual
 	// subtitle (just the original) — signal failure so the caller falls back
 	// to the single ASR subtitle instead of showing a fake "dual".
@@ -1899,6 +1983,27 @@ func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
 		return fmt.Errorf("字幕 %s 暫無法載入（可能被 YouTube 限流、或此語言無可用字幕），請稍後再試", name)
 	}
 
+	// 如果雙字幕已啟用且雙字幕檔已存在，直接載入雙字幕（含原始＋翻譯），
+	// 避免只顯示單軌。
+	if p.currentVideoID != "" {
+		cfg, _ := config.Load()
+		if cfg.DualSubtitle && cfg.DualTargetLang != "" {
+			rawLang := name
+			if i := strings.IndexByte(name, ':'); i >= 0 {
+				rawLang = name[i+1:]
+			}
+			// 雙字幕檔名使用完整的 ASR key（含 -orig），跟 buildTranslatorDualSubtitle 一致。
+			dualPath := filepath.Join(
+				yt.SubtitleDirFor(p.currentVideoID),
+				"dual-"+sanitizeFileName(rawLang)+"-"+sanitizeFileName(cfg.DualTargetLang)+"-tr.vtt",
+			)
+			if _, err := os.Stat(dualPath); err == nil {
+				log.Printf("[player] SetSubtitle %s: reusing dual subtitle %s", name, filepath.Base(dualPath))
+				path = dualPath
+			}
+		}
+	}
+
 	switch p.playbackMode {
 	case PlaybackInternal:
 		m, err := p.ensureMPV()
@@ -1941,11 +2046,22 @@ func (p *PlayerService) SetSubtitle(ctx context.Context, name string) error {
 // track that cannot be fetched returns "" so the caller can treat it as
 // unavailable and dim its button.
 func (p *PlayerService) subtitleFilePath(ctx context.Context, name string) string {
-	// 1) Already fetched -> instant.
+	// 1) Already fetched -> instant. Try the exact key first, then with
+	// "a:" / "m:" prefixes (auto/manual) since callers may pass the bare
+	// language code.
 	p.subMu.Lock()
 	if path := p.subFiles[name]; path != "" {
 		p.subMu.Unlock()
 		return path
+	}
+	if !strings.ContainsRune(name, ':') {
+		for _, prefix := range []string{"a:", "m:"} {
+			if path := p.subFiles[prefix+name]; path != "" {
+				p.subFiles[name] = path // cache under the bare key too
+				p.subMu.Unlock()
+				return path
+			}
+		}
 	}
 	// 2) Someone is already downloading this track -> wait for their result.
 	ch, inFlight := p.subFetchCh[name]
@@ -2089,6 +2205,16 @@ func (p *PlayerService) subtitleByName(name string) (yt.Subtitle, bool) {
 	for _, t := range p.subTracks {
 		if t.Language == name {
 			return t, true
+		}
+	}
+	// 補上 a: / m: 前綴再試（自動/手動字幕 track 的 key 帶前綴）
+	if !strings.ContainsRune(name, ':') {
+		for _, prefix := range []string{"a:", "m:"} {
+			for _, t := range p.subTracks {
+				if t.Language == prefix+name {
+					return t, true
+				}
+			}
 		}
 	}
 	return yt.Subtitle{}, false

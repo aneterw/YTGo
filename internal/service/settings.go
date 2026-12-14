@@ -46,7 +46,14 @@ func (SettingsService) SaveConfig(ctx context.Context, cfg *config.Config) error
 	if cfg.VORenderer == "" {
 		cfg.VORenderer = existing.VORenderer
 	}
-	cfg.APIKey = existing.APIKey
+	// API Key: 用前端送的值（非空時更新，空則保留磁碟舊值）。
+	if cfg.APIKey != "" {
+		existing.APIKey = cfg.APIKey
+	} else {
+		cfg.APIKey = existing.APIKey
+	}
+	// OAuth token 和 cookies 由各自流程管理（OAuth 登入 / cookie 匯入），
+	// 設定頁送來的值不可靠，保留磁碟舊值。
 	cfg.OAuthToken = existing.OAuthToken
 	cfg.CookiesAll = existing.CookiesAll
 	return cfg.Save()

@@ -135,6 +135,14 @@
     .view-mode-btn.active { background: var(--accent); border-color: var(--accent); color: #000; }
     .view-mode-btn svg { width: 18px; height: 18px; }
 
+    .sort-btn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600; border-radius: 10px; background: var(--bg-tertiary); border: 1px solid var(--border); color: var(--fg-primary); cursor: pointer; transition: all 0.15s; white-space: nowrap; }
+    .sort-btn:hover { background: var(--bg-hover); border-color: var(--border-hover); color: var(--fg-primary); }
+    .sort-btn.active { background: var(--accent); border-color: var(--accent); color: #000; }
+    .sort-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
+    .sort-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .sort-btn.sort-ready { background: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary)); border-color: var(--accent); color: var(--fg-primary); }
+    .sort-btn.sort-ready:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #000; }
+
     .video-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; }
     @media (max-width: 1400px) { .video-grid { grid-template-columns: repeat(4, 1fr); } }
     @media (max-width: 1000px) { .video-grid { grid-template-columns: repeat(3, 1fr); } }
@@ -532,6 +540,10 @@
             </button>
             <button class="view-mode-btn" id="listViewBtn" aria-label="列表檢視" title="列表檢視">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+            </button>
+            <button class="sort-btn" id="sortPublishedBtn" aria-label="依發布時間排序（最新優先）" title="需等待 6 個頁面都載入完畢後再進行最新排序">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14l-7 7m0 0l-7-7m7 7V3"/><path d="M3 14h18M18 2l-7 7m0 0l-7-7M18 2V22"/></svg>
+              發布時間最近
             </button>
           </div>
         </div>

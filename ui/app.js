@@ -15,6 +15,7 @@ const state = {
   lastKeyword: (() => { try { return localStorage.getItem('ytgo_last_keyword') || null; } catch (e) { return null; } })(),
   searchPage: 1,
   searchTotalPages: 1,
+  searchSort: 'default',
   searchCache: {},
   channelId: null,
   channelOrigin: 'search',
@@ -159,6 +160,7 @@ async function doSearch(keyword, page = 1, pageToken = '') {
     cache.total = res.total || 0;
 
     state.videos = results;
+    state.searchSort = 'default';
     state.lastKeyword = keyword;
     const inputEl = document.getElementById('searchInput');
     // Don't leave the searched keyword sitting in the box; the "搜尋：xxx"
@@ -173,6 +175,7 @@ async function doSearch(keyword, page = 1, pageToken = '') {
     } catch (e) {}
     state.searchPage = res.page || 1;
     state.searchTotalPages = res.total_pages || 1;
+    updateSortBtnState();
     // Persist the in-memory page cache (all fetched pages + tokens + current
     // page) so a reopened app can navigate pages 2-6 without re-searching.
     saveSearchCache();
@@ -256,7 +259,10 @@ async function fetchRemainingPages(keyword, page, pageToken) {
     cache.pages[page] = res.results;
     if (res.next_token) cache.tokens[page + 1] = res.next_token;
     cache.total = res.total || cache.total;
+    // 背景抓取途中也同步總頁數，避免 state.searchTotalPages 卡在 1 導致排序只處理第 1 頁
+    state.searchTotalPages = Math.min(Math.ceil((cache.total || 0) / 30), 6);
     saveSearchCache(); // persist each fetched page so a close mid-fill still saves progress
+    updateSortBtnState();
 
     if (state.view === 'search' && state.lastKeyword === keyword) {
       renderSearchPager(state.searchPage, 6, cache.total);
@@ -313,6 +319,7 @@ function renderSearchPager(page, totalPages, total) {
       if (c && c.pages[targetPage]) {
         state.videos = c.pages[targetPage];
         state.searchPage = targetPage;
+        // 排序狀態保留：點擊分頁時不重設 searchSort，讓第 2～6 頁也顯示已排序的結果
         renderVideoGrid('searchGrid', c.pages[targetPage]);
         renderSearchPager(targetPage, 6, c.total);
         updatePageIndicator(targetPage, 6, c.total);
@@ -328,6 +335,76 @@ function renderSearchPager(page, totalPages, total) {
   document.getElementById('pageNext').disabled = page >= displayPages;
   const tc = document.getElementById('pageTotalCount');
   if (tc) tc.textContent = total ? (total + ' 筆結果') : '';
+}
+
+// 將所有已快取的搜尋結果（最多 6 頁 × 30 = 180 筆）依發布時間
+// 降序（最新優先）重新排列，並重新分頁（30 筆/頁）後再渲染。
+function sortVideosByPublished() {
+  const kw = state.lastKeyword;
+  if (!kw) {
+    showToast('請先搜尋關鍵字', 'info');
+    return;
+  }
+  const cache = state.searchCache[kw];
+  if (!cache) {
+    showToast('尚無搜尋結果可排序', 'info');
+    return;
+  }
+  // 檢查所有實際頁面是否都已載入完畢（最多 6 頁）
+  const allPages = [];
+  for (let p = 1; p <= 6; p++) {
+    const page = cache.pages[p];
+    if (!page || page.length === 0) {
+      showToast('需等待 6 個頁面都載入完畢後再進行最新排序', 'warning');
+      return;
+    }
+    allPages.push(...page);
+  }
+  // 依 published_at 降序（越新越前面）；無發布時間的排在最後
+  allPages.sort((a, b) => {
+    const ta = a.published_at ? new Date(a.published_at).getTime() : NaN;
+    const tb = b.published_at ? new Date(b.published_at).getTime() : NaN;
+    if (isNaN(ta) && isNaN(tb)) return 0;
+    if (isNaN(ta)) return 1;
+    if (isNaN(tb)) return -1;
+    return tb - ta;
+  });
+  // 重新切分：每頁 30 筆，共 6 頁，並把結果蓋回 Cache（第 1～6 頁都會被覆寫）
+  const perPage = 30;
+  const newPages = {};
+  for (let p = 1; p <= 6; p++) {
+    const start = (p - 1) * perPage;
+    const end = start + perPage;
+    newPages[p] = allPages.slice(start, end);
+  }
+  cache.pages = newPages;
+  state.videos = newPages[1] || [];
+  state.searchPage = 1;
+  state.searchSort = 'published';
+  renderVideoGrid('searchGrid', newPages[1] || []);
+  renderSearchPager(1, 6, cache.total || 0);
+  updatePageIndicator(1, 6, cache.total || 0);
+  saveSession();
+  saveSearchCache();
+  showToast('已依發布時間排序 ' + allPages.length + ' 筆影片（最新優先）', 'success');
+}
+
+// 根據快取頁面載入狀態，更新「發布時間最近」按鈕的啟用/禁用（亮起/暗淡）。
+// 只有當全部實際頁面都載入完畢，按鈕才會亮起可點擊。
+function updateSortBtnState() {
+  const btn = document.getElementById('sortPublishedBtn');
+  if (!btn) return;
+  const kw = state.lastKeyword;
+  if (!kw) { btn.disabled = true; btn.classList.remove('sort-ready'); return; }
+  const cache = state.searchCache[kw];
+  if (!cache) { btn.disabled = true; btn.classList.remove('sort-ready'); return; }
+  const totalPages = Math.min(state.searchTotalPages || 1, 6);
+  for (let p = 1; p <= totalPages; p++) {
+    const page = cache.pages[p];
+    if (!page || page.length === 0) { btn.disabled = true; btn.classList.remove('sort-ready'); return; }
+  }
+  btn.disabled = false;
+  btn.classList.add('sort-ready');
 }
 
 function pagerWindowStart(page) {
@@ -1402,6 +1479,7 @@ function applySettingsToUI(cfg) {
   document.getElementById('oauthClientId').value = cfg.oauth_client_id || '';
   document.getElementById('oauthClientSecret').value = cfg.oauth_client_secret || '';
   document.getElementById('oauthRedirectUri').value = cfg.oauth_redirect_uri || 'http://localhost:8080/callback';
+  document.getElementById('apiKey').value = cfg.api_key || '';
   document.getElementById('llmBaseUrl').value = cfg.llm_base_url || '';
   document.getElementById('llmApiKey').value = cfg.llm_api_key || '';
   document.getElementById('llmModel').value = cfg.llm_model || '';
@@ -1464,6 +1542,7 @@ function collectSettingsFromUI() {
     oauth_client_id: (document.getElementById('oauthClientId').value || '').trim(),
     oauth_client_secret: (document.getElementById('oauthClientSecret').value || '').trim(),
     oauth_redirect_uri: (document.getElementById('oauthRedirectUri').value || '').trim() || 'http://localhost:8080/callback',
+    api_key: (document.getElementById('apiKey').value || '').trim(),
     llm_base_url: (document.getElementById('llmBaseUrl').value || '').trim(),
     llm_api_key: (document.getElementById('llmApiKey').value || '').trim(),
     llm_model: (document.getElementById('llmModel').value || '').trim(),
@@ -1625,6 +1704,7 @@ function restoreCachedResults() {
     updatePageIndicator(targetPage, totalPages, cache.total || 0);
     setSearchKeywordLabel(kw);
     updateTabCounts();
+    updateSortBtnState();
     // Restore the exact scroll position of the search list (after layout).
     if (typeof cached.scroll === 'number' && cached.scroll > 0) {
       const sec = document.getElementById('searchSection');
@@ -2467,6 +2547,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindChannel();
   bindSearchPager();
   bindKwDropdown();
+
+  // 發布時間最近排序按鈕（初始為禁用，待 6 頁全載入後才亮起）
+  const sortPublishedBtn = document.getElementById('sortPublishedBtn');
+  if (sortPublishedBtn) {
+    sortPublishedBtn.disabled = true;
+    sortPublishedBtn.classList.remove('sort-ready');
+    sortPublishedBtn.addEventListener('click', sortVideosByPublished);
+  }
 
   // Auto-focus search input
   searchInput.focus();

@@ -69,13 +69,14 @@ func TestTranslateWithParallelSplitAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Split: even-index lines (a,c) -> google; odd (b,d) -> caiyun.
-	// Direct: a fails (google), b=C:b, c=G:c, d fails (caiyun).
+	// Weighted buckets (DeepL/Microsoft disabled): google owns bucket 0 only;
+	// caiyun owns buckets 1-9. So a->google, b/c/d->caiyun.
+	// Direct: a fails (google), b=C:b, c=C:c, d fails (caiyun).
 	// Chain for [a,d]: caiyun fills a=C:a, d still fails; google fills d=G:d.
 	want := map[string]string{
 		"a": "C:a",
 		"b": "C:b",
-		"c": "G:c",
+		"c": "C:c",
 		"d": "G:d",
 	}
 	if !reflect.DeepEqual(got, want) {

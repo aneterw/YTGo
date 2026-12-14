@@ -432,7 +432,12 @@ func microsoftTranslate(ctx context.Context, from, to string, lines []string, cf
 				return out, ctx.Err()
 			}
 		}
-		body := []map[string]string{{"Text": strings.Join(chunk.lines, "\n")}}
+		// 每行各自構成一個 Text 物件，讓 Azure 回傳的 translations 與輸入行一一對應，
+		// 避免 Azure 把多行合併成一段 prose 導致「行數不符」而整段失敗。
+		body := make([]map[string]string, len(chunk.lines))
+		for j, line := range chunk.lines {
+			body[j] = map[string]string{"Text": line}
+		}
 		b, _ := json.Marshal(body)
 
 		data, err := httpPost(ctx, u.String(), headers, string(b))
@@ -447,16 +452,21 @@ func microsoftTranslate(ctx context.Context, from, to string, lines []string, cf
 			return out, fmt.Errorf("Microsoft Translator 回應為空")
 		}
 
-		translations, ok := result[0]["translations"].([]interface{})
-		if !ok || len(translations) == 0 {
-			return out, fmt.Errorf("Microsoft Translator 回應格式異常")
-		}
-		got := strings.Split(strings.ReplaceAll(translations[0].(map[string]interface{})["text"].(string), "\r\n", "\n"), "\n")
-		if len(got) != len(chunk.lines) {
-			return out, fmt.Errorf("Microsoft Translator 行數不符: %d != %d", len(got), len(chunk.lines))
-		}
+		// Azure 回傳是一個陣列，每個元素對應一個輸入行，
+		// 每個元素內部有一個 translations 陣列，取 translations[0].text
 		for j, src := range chunk.lines {
-			if t := strings.TrimSpace(got[j]); t != "" && t != src {
+			if j >= len(result) {
+				break
+			}
+			item := result[j]
+			translations, ok := item["translations"].([]interface{})
+			if !ok || len(translations) == 0 {
+				continue
+			}
+			transMap, _ := translations[0].(map[string]interface{})
+			t, _ := transMap["text"].(string)
+			t = strings.TrimSpace(t)
+			if t != "" && t != src {
 				out[src] = t
 			}
 		}
@@ -613,6 +623,16 @@ func normalizeSource(lang string) string {
 	return strings.TrimSuffix(lang, "-orig")
 }
 
+// normalizeLang 去掉語言代碼的地區後綴，讓 DeepL / Caiyun 等服務
+// 接受：en-US -> en, zh-Hant -> zh, zh-TW -> zh, en-GB -> en
+func normalizeLang(lang string) string {
+	parts := strings.SplitN(lang, "-", 2)
+	if len(parts) == 2 {
+		return parts[0]
+	}
+	return lang
+}
+
 // Translate translates every line into target. The workload is first split
 // into two 	shares — Google and Caiyun translate theirs in parallel (2000-char
 // batches, 450ms gap). Any lines a service failed to translate are retried
@@ -627,6 +647,10 @@ func Translate(ctx context.Context, from, target string, lines []string, microso
 		deepLKey, deepLEndpoint := GetDeepLConfigFromEnv()
 		deeplCfg = DeepLConfig{Key: deepLKey, Endpoint: deepLEndpoint}
 	}
+	// 標準化語言代碼（去掉地區後綴），避免 DeepL/Caiyun 等服務
+	// 拒絕 en-US、zh-Hant 這種帶地區碼的代碼而導致翻譯整體失敗。
+	from = normalizeLang(from)
+	target = normalizeLang(target)
 	return translateWith(ctx, from, target, lines, googleTranslate, caiyunTranslate, youdaoTranslate, microsoftCfg, deeplCfg)
 }
 
@@ -658,50 +682,66 @@ func translateWith(
 	}
 	from = normalizeSource(from)
 
-	// Build the parallel worker set and how to split lines among them. DeepL
-	// joins as a third worker when it's configured, so the ratios are:
-	//   DeepL present: 20% Google / 30% DeepL / 50% Caiyun
-	//   no DeepL:      1/3 Google / 2/3 Caiyun (unchanged)
-	// Google's free endpoint re-segments prose and falls back to slow per-line
-	// requests, so it keeps the smallest share; Caiyun is the workhorse.
+	// Build the parallel worker set with weighted buckets (i%10). Target
+	// ratios when all services are configured:
+	//   Google 10% (bucket 0)
+	//   DeepL  20% (buckets 1,2)
+	//   Microsoft 20% (buckets 3,4)
+	//   Caiyun  50% (buckets 5-9)
+	// If a service is not configured, its buckets are merged into Caiyun.
 	deeplOn := deepLCfg.IsValid()
-	parallel := []struct {
-		name string
-		fn   serviceFunc
-	}{
-		{"google", google},
+	microsoftOn := microsoftCfg.IsValid()
+
+	type wsvc struct {
+		name    string
+		fn      serviceFunc
+		buckets map[int]bool
+	}
+
+	deeplFn := func(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+		return deepLTranslate(ctx, from, to, lines, deepLCfg)
+	}
+	microsoftFn := func(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
+		return microsoftTranslate(ctx, from, to, lines, microsoftCfg)
+	}
+
+	svcs := []wsvc{
+		{name: "google", fn: google, buckets: map[int]bool{0: true}},
 	}
 	if deeplOn {
-		parallel = append(parallel, struct {
-			name string
-			fn   serviceFunc
-		}{"deepl", func(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
-			return deepLTranslate(ctx, from, to, lines, deepLCfg)
-		}})
+		svcs = append(svcs, wsvc{name: "deepl", fn: deeplFn, buckets: map[int]bool{1: true, 2: true}})
 	}
-	parallel = append(parallel, struct {
+	if microsoftOn {
+		svcs = append(svcs, wsvc{name: "microsoft", fn: microsoftFn, buckets: map[int]bool{3: true, 4: true}})
+	}
+	// Caiyun takes buckets 5-9 plus any buckets whose service is missing.
+	caiyunBuckets := map[int]bool{5: true, 6: true, 7: true, 8: true, 9: true}
+	if !deeplOn {
+		caiyunBuckets[1] = true
+		caiyunBuckets[2] = true
+	}
+	if !microsoftOn {
+		caiyunBuckets[3] = true
+		caiyunBuckets[4] = true
+	}
+	svcs = append(svcs, wsvc{name: "caiyun", fn: caiyun, buckets: caiyunBuckets})
+
+	parallel := make([]struct {
 		name string
 		fn   serviceFunc
-	}{"caiyun", caiyun})
+	}, len(svcs))
+	for i, s := range svcs {
+		parallel[i].name = s.name
+		parallel[i].fn = s.fn
+	}
 
 	shares := make([][]string, len(parallel))
 	for i, line := range unique {
-		if deeplOn {
-			// buckets [google, deepl, caiyun]; i%10: <2 G(20%), <5 D(30%), else C(50%)
-			switch i % 10 {
-			case 0, 1:
-				shares[0] = append(shares[0], line)
-			case 2, 3, 4:
-				shares[1] = append(shares[1], line)
-			default:
-				shares[2] = append(shares[2], line)
-			}
-		} else {
-			// buckets [google, caiyun]; i%3==0 G(1/3), else C(2/3)
-			if i%3 == 0 {
-				shares[0] = append(shares[0], line)
-			} else {
-				shares[1] = append(shares[1], line)
+		r := i % 10
+		for j, svc := range svcs {
+			if svc.buckets[r] {
+				shares[j] = append(shares[j], line)
+				break
 			}
 		}
 	}
@@ -731,25 +771,66 @@ func translateWith(
 	}
 	wg.Wait()
 
+	// 合併平行結果：若某平行服務呼叫失敗，該服務負責的全部 lines
+	// 記錄下來，交由 Microsoft 重翻；成功的服務再逐行檢查缺漏。
 	merged := map[string]string{}
 	var missing []string
-	counts := map[string]int{} // per-service line contribution, for the log
+	failedLines := map[string][]string{}
+	counts := map[string]int{}
 	for i, part := range shares {
+		svcName := parallel[i].name
+		if _, failed := svcErrs[svcName]; failed {
+			failedLines[svcName] = append(failedLines[svcName], part...)
+			continue
+		}
 		for _, line := range part {
 			if t, ok := results[i][line]; ok && t != "" {
 				merged[line] = t
-				counts[parallel[i].name]++
+				counts[svcName]++
 			} else {
 				missing = append(missing, line)
 			}
 		}
 	}
 
-	// Fallback chain for lines the two parallel services failed to translate:
-	// try the other parallel service first, then Microsoft Translator, then
-	// DeepL (if configured). Youdao is disabled: its endpoints (aidemo/trans,
-	// the fanyi SPA webtranslate) are gated behind a dynamic anti-crawler
-	// signature, so a cookie alone can't drive them.
+	// 平行服務失敗時，優先由 Microsoft 翻譯該服務負責的 lines
+	if microsoftCfg.IsValid() && len(failedLines) > 0 {
+		var microsoftRetry []string
+		seen := map[string]bool{}
+		for _, lines := range failedLines {
+			for _, line := range lines {
+				if !seen[line] {
+					seen[line] = true
+					microsoftRetry = append(microsoftRetry, line)
+				}
+			}
+		}
+		if len(microsoftRetry) > 0 {
+			got, merr := microsoftTranslate(ctx, from, targetLang("microsoft", target), microsoftRetry, microsoftCfg)
+			if merr == nil {
+				for _, line := range microsoftRetry {
+					if t, ok := got[line]; ok && t != "" {
+						merged[line] = t
+						counts["microsoft"]++
+					} else {
+						missing = append(missing, line)
+					}
+				}
+			} else {
+				svcErrs["microsoft"] = merr
+				if firstErr == nil {
+					firstErr = merr
+				}
+				missing = append(microsoftRetry, missing...)
+			}
+		}
+	}
+
+	// Fallback chain for lines the parallel services failed to translate:
+	// try the other parallel service first. Microsoft and DeepL already ran
+	// in the parallel stage (plus the failed-service retry above), so they are
+	// not repeated here. Youdao is disabled: its endpoints need a dynamic
+	// anti-crawler signature, so a cookie alone can't drive them.
 	chain := []struct {
 		name string
 		fn   func(context.Context, string, string, []string) (map[string]string, error)
@@ -757,22 +838,6 @@ func translateWith(
 		{"caiyun", caiyun},
 		{"google", google},
 		// {"youdao", youdao},  // disabled: youdao's API needs a dynamic sign param
-	}
-	if microsoftCfg.IsValid() {
-		chain = append(chain, struct {
-			name string
-			fn   func(context.Context, string, string, []string) (map[string]string, error)
-		}{"microsoft", func(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
-			return microsoftTranslate(ctx, from, to, lines, microsoftCfg)
-		}})
-	}
-	if deepLCfg.IsValid() {
-		chain = append(chain, struct {
-			name string
-			fn   func(context.Context, string, string, []string) (map[string]string, error)
-		}{"deepl", func(ctx context.Context, from, to string, lines []string) (map[string]string, error) {
-			return deepLTranslate(ctx, from, to, lines, deepLCfg)
-		}})
 	}
 	// Which services are actually in play (for the log line).
 	available := map[string]bool{"google": true, "caiyun": true}

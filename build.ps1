@@ -9,7 +9,7 @@ param(
     # Official (release) builds run in the GUI subsystem: no debug console
     # window. Use -Debug to keep a console for log inspection during dev.
     [switch]$Debug,
-    [switch]$Installer,
+    [switch]$Installer
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,8 +17,10 @@ $ErrorActionPreference = "Stop"
 Write-Host "=== YTGo Build Script ===" -ForegroundColor Cyan
 Write-Host "Version: $Version" -ForegroundColor Gray
 Write-Host "Output:  $OutputDir" -ForegroundColor Gray
-Write-Host "LibMPV:  $($NoLibMpv.IsPresent ? 'Disabled' : 'Enabled')" -ForegroundColor Gray
-Write-Host "Subsystem: $($Debug ? 'console (debug)' : 'windowsgui (no console)')" -ForegroundColor Gray
+$libMpvLabel = if ($NoLibMpv) { 'Disabled' } else { 'Enabled' }
+$subsystemLabel = if ($Debug) { 'console (debug)' } else { 'windowsgui (no console)' }
+Write-Host "LibMPV:  $libMpvLabel" -ForegroundColor Gray
+Write-Host "Subsystem: $subsystemLabel" -ForegroundColor Gray
 
 # Clean output
 if (Test-Path $OutputDir) {
@@ -54,6 +56,8 @@ Write-Host "`nBuild successful!" -ForegroundColor Green
 $assets = @(
     "ui\index.html",
     "ui\app.js",
+    "ui\native.html",
+    "ui\native.js",
     "ui\icon.png",
     "ui\vendor\qrcode.min.js",
     "internal\i18n\zh-TW.json",

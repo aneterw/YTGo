@@ -1,5 +1,11 @@
 cloud.google.com/go/compute/metadata v0.3.0 h1:Tz+eQXMEqDIKRsmY3cHTL6FVaynIjX2QxYC4trgAKZc=
 cloud.google.com/go/compute/metadata v0.3.0/go.mod h1:zFmK7XCadkQkj6TtorcaGlCW1hT1fIilQDwofLpJ20k=
+github.com/ApesPlan/OpenCC-go v0.0.2 h1:6Yz7E7tioMh/dpOMbHyj59qHZL30O9jmGmKhieQiMNQ=
+github.com/ApesPlan/OpenCC-go v0.0.2/go.mod h1:cj8F1XDVG1Ozu3RkWeaSn11e1vSQ/oFnhsbk3sL1vqA=
+github.com/ApesPlan/prefixtree-OpenCC v0.0.1 h1:IUkCLgeeR4KthhTVyvebFhTtAL/2AFWaELLPxgdrIp4=
+github.com/ApesPlan/prefixtree-OpenCC v0.0.1/go.mod h1:SiIhatLsC76OcNp+8FWyte/UJVSlQOfSyGP/A67Thz0=
+github.com/ApesPlan/prefixtree-core v0.0.0-20200724072454-be92dad4a8df h1:DQezQoeXUVrwqRyzb7HTpY/do7sPWRVVzVYaeDBDEPw=
+github.com/ApesPlan/prefixtree-core v0.0.0-20200724072454-be92dad4a8df/go.mod h1:VRdzaC6I1RuPNF2EQl/dnXx19SXmZsnfc/Qv4cBNMUU=
 github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
 github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
 github.com/egoist/mygo v0.11.1 h1:rbPpwg532rFy+ZMYJq8OsY/2W1b9UdVi/zhCBJSyArU=

@@ -85,7 +85,7 @@ func (SummaryService) Summarize(ctx context.Context, req SummaryRequest) (Summar
 	if err != nil {
 		return SummaryResult{}, err
 	}
-	llmCfg := llm.Config{BaseURL: cfg.LLMBaseURL, APIKey: cfg.LLMAPITKey, Model: cfg.LLMModel, Thinking: cfg.LLMThinking}
+	llmCfg := llm.Config{BaseURL: cfg.LLMBaseURL, APIKey: cfg.LLMAPITKey, Model: cfg.LLMModel, Thinking: cfg.LLMThinking, Temperature: cfg.LLMTemperatureValue()}
 	if !llm.IsConfigured(llmCfg) {
 		var missing []string
 		if strings.TrimSpace(cfg.LLMBaseURL) == "" {
@@ -128,13 +128,24 @@ func (SummaryService) Summarize(ctx context.Context, req SummaryRequest) (Summar
 		return SummaryResult{}, fmt.Errorf("字幕內容為空")
 	}
 	var b strings.Builder
+	var prev string
 	for _, c := range cues {
-		if line := stripVttTags(c.text); line != "" {
-			b.WriteString(line)
-			b.WriteString("\n")
+		line := stripVttTags(c.text)
+		if line == "" {
+			continue
 		}
+		// ASR WebVTT 的 rolling captions 會讓同一句話連續重複 2~3 次
+		// （一行「已完成」＋一行「逐字滾動」，去掉 <c> 標籤後完全相同）。
+		// 只合并「連續」重複，保留相隔很遠的真正重複對話。
+		if line == prev {
+			continue
+		}
+		prev = line
+		b.WriteString(line)
+		b.WriteString("\n")
 	}
 	transcript := b.String()
+	log.Printf("[summary] 字幕清洗: %d cues -> %d 行（去掉連續重複）", len(cues), strings.Count(transcript, "\n"))
 	const maxTranscript = 48000
 	if len(transcript) > maxTranscript {
 		transcript = transcript[:maxTranscript] + "\n…（字幕過長，僅截取前面部分，請在總結中說明）"

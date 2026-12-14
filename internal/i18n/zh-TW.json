@@ -141,6 +141,8 @@
   "settings.llm_probe": "探測模型",
   "settings.llm_actions": "連線測試",
   "settings.summary_lang": "AI 總結語言",
+  "settings.llm_temperature": "Temperature（創意度）",
+  "settings.llm_temperature_desc": "0 最實際、忠於字幕；1 最天馬行空、自由發想",
   "settings.summary_prompt": "自訂提示詞（可選）",
   "settings.summary_prompt_desc": "留空使用內建的豐富总结結構；填寫後以你的提示詞為準",
   "settings.tts_voice": "朗讀聲線",

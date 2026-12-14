@@ -141,6 +141,8 @@
   "settings.llm_probe": "Probe models",
   "settings.llm_actions": "Connection Test",
   "settings.summary_lang": "AI Summary Language",
+  "settings.llm_temperature": "Temperature (creativity)",
+  "settings.llm_temperature_desc": "0 = factual, faithful to subtitles; 1 = wild, free-form",
   "settings.summary_prompt": "Custom Prompt (optional)",
   "settings.summary_prompt_desc": "Leave empty to use the built-in five-section structure; otherwise your prompt is used",
   "settings.tts_voice": "Narration Voice",

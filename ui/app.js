@@ -1214,10 +1214,15 @@ function renderMarkdown(md) {
     .replace(/(?<!\n)#{1,3} /g, '\n$&')
     .split('\n');
   const out = [];
-  let list = null; // 'ul' | 'ol'
+  let list = null; // 'ul' | 'ol' | 'points'
+  let pointNum = 0;
   let fence = false;
   let diagram = [];
-  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  const closeList = () => {
+    if (!list) return;
+    out.push(list === 'points' ? '</ul>' : `</${list}>`);
+    list = null;
+  };
   for (const raw of lines) {
     if (/^```/.test(raw.trim())) {
       if (!fence) { closeList(); out.push('<pre class="summary-diagram"><code>'); diagram = []; fence = true; }
@@ -1236,17 +1241,20 @@ function renderMarkdown(md) {
       out.push(`<li>${inline(ul[1])}</li>`);
       continue;
     }
-    // Ordered list: accept ASCII "." / ")" and CJK "、" / "．" markers, with
-    // or without a following space. The markers are consumed — <ol> renumbers
-    // sequentially, so LLM output like "1. / 1. / 1." still shows 1, 2, 3.
+    // Ordered list (重要內容等): render as custom numbered badges instead of
+    // the browser's default 1. 2. 3. — sequential numbering is generated here
+    // so even "1. / 1. / 1." LLM output shows 1, 2, 3.
     const ol = t.match(/^\d+\s*[.)、．](?!\d)\s*(.*)/);
     if (ol) {
-      if (list !== 'ol') { closeList(); out.push('<ol>'); list = 'ol'; }
-      out.push(`<li>${inline(ol[1])}</li>`);
+      if (list !== 'points') { closeList(); out.push('<ul class="summary-points">'); list = 'points'; pointNum = 0; }
+      pointNum++;
+      out.push(`<li><span class="pt-num">${pointNum}</span><span class="pt-body">${inline(ol[1])}</span></li>`);
       continue;
     }
-    closeList();
+    // 空行不關閉 list：LLM 常在每個重點之間留空行，若在此 closeList，
+    // 每個重點會變成獨立 <ul>，編號永遠從 1 開始（「都是第一點」）。
     if (t === '') continue;
+    closeList();
     out.push(`<p>${inline(t)}</p>`);
   }
   closeList();
@@ -1521,6 +1529,13 @@ function applySettingsToUI(cfg) {
   document.getElementById('llmApiKey').value = cfg.llm_api_key || '';
   document.getElementById('llmModel').value = cfg.llm_model || '';
   document.getElementById('llmThinking').value = cfg.llm_thinking || 'auto';
+  const tempEl = document.getElementById('llmTemperature');
+  if (tempEl) {
+    const tv = (typeof cfg.llm_temperature === 'number') ? cfg.llm_temperature : 0.3;
+    tempEl.value = tv;
+    const tvLabel = document.getElementById('llmTemperatureValue');
+    if (tvLabel) tvLabel.textContent = String(tv);
+  }
   document.getElementById('summaryLang').value = cfg.summary_lang || 'zh-Hant';
   document.getElementById('summaryPrompt').value = cfg.summary_prompt || '';
   const ttsVoiceSel = document.getElementById('ttsVoice');
@@ -1584,6 +1599,7 @@ function collectSettingsFromUI() {
     llm_api_key: (document.getElementById('llmApiKey').value || '').trim(),
     llm_model: (document.getElementById('llmModel').value || '').trim(),
     llm_thinking: document.getElementById('llmThinking').value || 'auto',
+    llm_temperature: parseFloat(document.getElementById('llmTemperature').value),
     summary_lang: document.getElementById('summaryLang').value || 'zh-Hant',
     summary_prompt: (document.getElementById('summaryPrompt').value || '').trim(),
     tts_voice: document.getElementById('ttsVoice') ? document.getElementById('ttsVoice').value : 'auto',
@@ -2545,6 +2561,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindEvent('volumeSlider', 'input', e => {
     const vv = document.getElementById('volumeValue');
     if (vv) vv.textContent = e.target.value + '%';
+  });
+  bindEvent('llmTemperature', 'input', e => {
+    const tv = document.getElementById('llmTemperatureValue');
+    if (tv) tv.textContent = e.target.value;
   });
 
   // Keyboard shortcuts

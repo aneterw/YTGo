@@ -24,6 +24,9 @@ type Config struct {
 	LLMAPITKey string `json:"llm_api_key"`
 	LLMModel   string `json:"llm_model"`
 	LLMThinking string `json:"llm_thinking"`
+	// LLMTemperature controls randomness. Nil means "use the default 0.3"
+	// (older configs without the field); 0 = factual, 1 = wild.
+	LLMTemperature *float64 `json:"llm_temperature,omitempty"`
 	SummaryLang   string `json:"summary_lang"`
 	SummaryPrompt string `json:"summary_prompt"`
 	TTSVoice      string `json:"tts_voice"`
@@ -95,6 +98,22 @@ var defaultConfig = Config{
 	VORenderer:    "gpu",
 	TTSVoice:      "auto",
 	TTSSpeed:      "1.15",
+}
+
+// LLMTemperatureValue returns the configured temperature, defaulting to 0.3
+// when the field is absent (older config files) or used from Default().
+func (c *Config) LLMTemperatureValue() float64 {
+	if c.LLMTemperature != nil {
+		v := *c.LLMTemperature
+		if v < 0 {
+			return 0
+		}
+		if v > 1 {
+			return 1
+		}
+		return v
+	}
+	return 0.3
 }
 
 const configFileName = "ytgo_config.json"

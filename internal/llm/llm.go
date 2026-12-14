@@ -39,6 +39,9 @@ type Config struct {
 	// NVIDIA's chat_template_kwargs.thinking_budget; other OpenAI-compatible
 	// endpoints ignore unknown fields.
 	Thinking string
+	// Temperature controls randomness: 0 = factual/deterministic, 1 = wild.
+	// Zero value (absent) falls back to 0.3 for callers that don't set it.
+	Temperature float64
 }
 
 func IsConfigured(c Config) bool {
@@ -68,13 +71,17 @@ func Chat(ctx context.Context, cfg Config, system, user string) (string, error) 
 		return "", fmt.Errorf("請先在設定中填入 LLM Base URL、API Key 與 Model")
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	temp := cfg.Temperature
+	if temp == 0 {
+		temp = 0.3
+	}
 	payload := map[string]any{
 		"model": cfg.Model,
 		"messages": []map[string]string{
 			{"role": "system", "content": system},
 			{"role": "user", "content": user},
 		},
-		"temperature": 0.3,
+		"temperature": temp,
 	}
 	if budget, ok := thinkingBudgets[cfg.Thinking]; ok {
 		payload["chat_template_kwargs"] = map[string]any{"thinking_budget": budget}

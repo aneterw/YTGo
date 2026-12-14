@@ -30,8 +30,9 @@ YTGo is a desktop YouTube client for Windows written entirely in Go. The UI is a
 
 ### Core
 - **Search & channels** — full-text video search, channel pages with paged video lists, watch history (resume-friendly), keyword history, and session restore.
-- **Two playback modes**
+- **Three playback modes**
   - *Internal*: MPV embedded in the window via libmpv (the release build ships `libmpv-2.dll`).
+  - *Native media*: the browser's own `<video>` engine in `/ui/native.html` — no MPV process at all. A same-origin `mygo://media/stream/` proxy feeds YouTube's DASH/HLS streams with Range support so segment fetches are not CORS-blocked. Subtitles are drawn by a custom letterbox-aware DOM overlay that shares the same font / size / color / position / background settings as MPV.
   - *External*: launch your own MPV/VLC-style player with custom arguments.
   - Quality/codec preference (AV1/AVC), hardware decoding (`d3d11va-copy`), GPU render backend, auto-play and volume — all in Settings.
 - **Subscriptions** — a local subscription list (add/remove channels by URL or ID) plus an official-subscriptions view after OAuth sign-in.
@@ -102,8 +103,10 @@ Config: `%APPDATA%\YTGo\ytgo_config.json`; subtitles & summaries: `%APPDATA%\YTG
 ┌─────────────────────────────────────────────────────────┐
 │  WebView2 UI (ui/*.html|js, embedded in the exe)        │
 │    tabs: Search · History · Subscriptions · AI · Settings│
+│    native.html: <video> + letterbox-aware subtitle overlay│
 └───────────────▲────────────────────────────────────────┘
                 │ mygo IPC (JSON, trusted bridge)
+                │ mygo://media/stream/  (Range proxy, no CORS)
 ┌───────────────┴────────────────────────────────────────┐
 │  Go services (internal/service): Search · History ·     │
 │   Subscription · Settings · Summary · TTS · Player      │
@@ -156,8 +159,9 @@ YTGo 是完全用 Go 撰寫的 Windows YouTube 桌面客戶端。介面是嵌入
 
 ### 核心
 - **搜尋與頻道**——全文影片搜尋、頻道頁（分頁影片清單）、觀看歷史（可從進度繼續）、關鍵字歷史、會話還原。
-- **兩種播放模式**
+- **三種播放模式**
   - *內建*：libmpv 直接嵌入視窗（正式安裝包附 `libmpv-2.dll`）。
+  - *原生媒體*：直接用瀏覽器本身的 `<video>` 引擎播放（`/ui/native.html`），完全不啟動 MPV。同源的 `mygo://media/stream/` proxy 以支援 Range 的方式餵入 YouTube 的 DASH／HLS 串流，避免分段請求被 CORS 擋掉。字幕由自訂的 letterbox 感知 DOM 覆蓋層繪製，與 MPV 共用字型／大小／顏色／位置／背景設定。
   - *外部*：用你指定的 MPV／VLC 等播放器執行檔與參數啟動。
   - 畫質／編碼偏好（AV1/AVC）、硬體解碼（`d3d11va-copy`）、GPU 渲染後端、自動播放與音量，皆可在設定調整。
 - **訂閱**——本機訂閱清單（以頻道 URL 或 ID 增減）與 OAuth 登入後的官方訂閱檢視。
@@ -228,8 +232,10 @@ YTGo 是完全用 Go 撰寫的 Windows YouTube 桌面客戶端。介面是嵌入
 ┌─────────────────────────────────────────────────────────┐
 │  WebView2 UI（ui/*.html|js，嵌入 exe）                   │
 │    頁簽：搜尋・觀看歷史・訂閱・AI 總結・設定               │
+│    native.html：<video>＋letterbox 感知字幕覆蓋層          │
 └───────────────▲────────────────────────────────────────┘
                 │ mygo IPC（JSON、可信橋接）
+                │ mygo://media/stream/（Range proxy、無 CORS）
 ┌───────────────┴────────────────────────────────────────┐
 │  Go services（internal/service）：搜尋・歷史・訂閱・      │
 │   設定・AI 總結・TTS・播放器                             │

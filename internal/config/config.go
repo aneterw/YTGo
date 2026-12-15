@@ -30,6 +30,7 @@ type Config struct {
 	SummaryLang   string `json:"summary_lang"`
 	SummaryPrompt string `json:"summary_prompt"`
 	TTSVoice      string `json:"tts_voice"`
+	SapiVoice     string `json:"sapi_voice"`
 	TTSSpeed      string `json:"tts_speed"`
 	CookiesAll     map[string]string `json:"cookies_all,omitempty"`
 

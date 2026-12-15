@@ -949,6 +949,13 @@ let summaryAudio = null;
 let speechQueued = 0;
 let speechToken = 0; // bumped on stop; in-flight callbacks check their token
 let cachedVoices = [];
+let ttsSegs = [];
+let ttsIndex = 0;
+let ttsPaused = false;
+let ttsReady = false;
+let ttsTimelineTimer = null;
+let ttsSynthTextKey = '';
+let ttsSeeking = false;
 
 // WebView2 (Edge) exposes Microsoft's free "Online (Natural)" neural voices
 // to speechSynthesis on Windows; prefer those when available. Voices load
@@ -1045,7 +1052,16 @@ async function fillTTSVoices(lang, current) {
 }
 
 function stripMdForSpeech(md) {
-  return String(md || '')
+  let s = String(md || '');
+  // Narration skips the structure-diagram section and starts at the
+  // 一句話總結 heading. The LLM output itself is untouched — only the
+  // starting point and markdown markup are adjusted. If the heading is
+  // missing (custom prompt), fall back to the full text.
+  const re = /^#{1,6}[^\S\n]*(?:一句話|一句话)[^\S\n]*(?:總結|总结)/gm;
+  let found = -1;
+  for (const m of s.matchAll(re)) { found = m.index; break; }
+  if (found >= 0) s = s.slice(found);
+  return s
     .replace(/```[\s\S]*?```/g, ' ')            // fenced diagram blocks
     .replace(/^#{1,6}\s*/gm, '')                  // heading markers
     .replace(/^[\s]*[-*]\s+/gm, '')               // list bullets
@@ -1063,13 +1079,66 @@ function setSpeakLabel(text) {
 
 function resetSpeakBtn() { setSpeakLabel(i18n.t('summary.speak')); }
 
+// updateSpeakBtnState toggles the visual "ready / not-ready" state of the
+// read-aloud button.
+function updateSpeakBtnState() {
+  const btn = document.getElementById('summarySpeakBtn');
+  if (!btn) return;
+  if (ttsReady) {
+    btn.classList.add('tts-ready');
+    btn.title = i18n.t('summary.tts_ready');
+  } else {
+    btn.classList.remove('tts-ready');
+    btn.title = state.summarySpeaking ? i18n.t('summary.speaking') : i18n.t('summary.tts_notready');
+  }
+}
+
+// updateTimeline refreshes the seek slider + time labels during TTS playback.
+function updateTimeline() {
+  const seek = document.getElementById('ttsSeek');
+  const cur = document.getElementById('ttsTimeCur');
+  const tot = document.getElementById('ttsTimeTotal');
+  if (!seek || !summaryAudio) return;
+  let curSec = 0;
+  for (let i = 0; i < ttsIndex; i++) curSec += ttsSegs[i] ? ttsSegs[i].dur : 0;
+  const a = summaryAudio;
+  curSec += a.currentTime || 0;
+  let totalSec = 0;
+  for (const s of ttsSegs) totalSec += s.dur || 0;
+  seek.max = Math.max(totalSec, 0.1);
+  seek.value = Math.min(curSec, totalSec);
+  if (cur) cur.textContent = fmtTtsTime(curSec);
+  if (tot) tot.textContent = fmtTtsTime(totalSec);
+}
+
+function fmtTtsTime(sec) {
+  sec = Math.max(0, sec | 0);
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m + ':' + String(s).padStart(2, '0');
+}
+
 function stopSpeaking() {
   if (summaryAudio) { summaryAudio.pause(); summaryAudio = null; }
+  if (sapiActive || sapiPaused) {
+    stopSapi();
+  }
+  if (sapiTimer) { clearInterval(sapiTimer); sapiTimer = null; }
+  if (ttsTimelineTimer) { clearInterval(ttsTimelineTimer); ttsTimelineTimer = null; }
+  ttsSegs = [];
+  ttsIndex = 0;
+  ttsPaused = false;
+  ttsReady = false;
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   speechQueued = 0;
   speechToken += 1;
   state.summarySpeaking = false;
   resetSpeakBtn();
+  updateSpeakBtnState();
+  const tl = document.getElementById('ttsTimeline');
+  const pb = document.getElementById('summaryPauseBtn');
+  if (tl) tl.style.display = 'none';
+  if (pb) pb.style.display = 'none';
 }
 
 // sysSpeak reads text aloud with the OS's default voices (Web Speech API),
@@ -1134,7 +1203,155 @@ function playNeural(b64, text, token, speed) {
   a.play().catch(fallBack);
 }
 
-function speakSummary() {
+// splitForSpeech: split text into chunks. The FIRST chunk holds 300 CJK
+// characters (counted by character, not bytes) so the first segment is
+// long enough for the background prefetch of segment 2 to stay ahead;
+// remaining chunks are ~400 CJK chars each.
+function splitForSpeech(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return [];
+  const FIRST = 300;  // first chunk: 300 characters
+  const REST = 400;   // subsequent chunks: 400 characters
+  const PUNCT = /[。！？.!?；;]/g;
+
+  // First chunk: exactly FIRST characters (hard cut).
+  const chunks = [t.slice(0, FIRST).trim()];
+  let rest = t.slice(FIRST).trim();
+
+  // Remaining chunks: ~REST characters at sentence boundaries.
+  while (rest.length > REST) {
+    let cut = -1;
+    const win = rest.slice(0, REST);
+    for (const m of win.matchAll(PUNCT)) cut = m.index + 1;
+    if (cut < REST / 3) cut = REST;
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+// speakWithSystem reads the summary aloud with the Windows SAPI 5 engine —
+// the "Online (Natural)" neural voices (default: Microsoft Yunyang Online
+// Natural). Plays directly on the audio device: no mp3 synthesis,
+// near-zero start latency.
+//
+// The full text is fed to SAPI in one call; the Go side splits it into
+// sentence pieces internally (Stop() reliability). Pause/resume uses the
+// timer-estimated elapsed time to find the next sentence boundary.
+//
+// This engine is fully independent from the Edge TTS 「朗讀」flow — it uses
+// its own state and never touches state.summarySpeaking.
+let sapiActive = false;       // SAPI read-aloud currently running
+let sapiPaused = false;      // user paused it
+let sapiText = '';           // full plain text of the current read-aloud
+let sapiSpeed = 1.15;       // speed factor used for the active session
+let sapiVoiceName = 'auto';
+let sapiElapsed = 0;        // seconds of audio already played (for resume)
+let sapiTimer = null;       // end-of-text timer (estimated duration)
+
+function sapiEstSeconds(text, speed) {
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+  const other = text.length - cjk;
+  return (cjk / 4.2 + other / 14) / (speed || 1.15);
+}
+
+// Next resume point: the end of the last sentence that should be finished.
+function sapiResumeCut(text, elapsedSec, speed) {
+  const targetChars = Math.floor(elapsedSec * 4.2 * (speed || 1.15));
+  const PUNCT = /[。！？.!?；;\n]/g;
+  let cut = -1;
+  for (const m of text.slice(0, Math.min(targetChars + 60, text.length)).matchAll(PUNCT)) {
+    cut = m.index + 1;
+  }
+  if (cut < targetChars * 0.5) cut = Math.min(targetChars, text.length);
+  return text.slice(cut);
+}
+
+function sapiStopTimer() {
+  if (sapiTimer) { clearTimeout(sapiTimer); sapiTimer = null; }
+}
+
+// 0.5 s tick to track elapsed seconds (for pause/resume only).
+function sapiStartProgress() {
+  // no-op: elapsed is tracked by the end-of-text timer instead
+}
+
+function sapiStopProgress() {
+  // no-op
+}
+
+function sapiFinish() {
+  sapiActive = false;
+  sapiPaused = false;
+  sapiElapsed = 0;
+  sapiStopTimer();
+  mygo.call('TTSService.SapiStop').catch(() => {});
+}
+
+function speakWithSystem() {
+  // Toggle: pause / resume.
+  if (sapiActive && sapiPaused) {
+    // RESUME: re-speak from the last sentence boundary.
+    sapiPaused = false;
+    const rest = sapiResumeCut(sapiText, sapiElapsed, sapiSpeed);
+    if (!rest.trim()) { sapiFinish(); return; }
+    mygo.call('TTSService.SapiSpeak', rest, sapiVoiceName, String(sapiSpeed))
+      .then(() => {
+        if (!sapiActive) return;
+        const est = sapiEstSeconds(rest, sapiSpeed);
+        sapiStopTimer();
+        sapiTimer = setTimeout(() => { if (sapiActive) sapiFinish(); }, est * 1000);
+      })
+      .catch(() => sapiFinish());
+    return;
+  }
+  if (sapiActive) {
+    // PAUSE: stop SAPI, remember progress.
+    sapiPaused = true;
+    sapiStopTimer();
+    mygo.call('TTSService.SapiStop').catch(e => console.warn('SapiStop 失敗:', e));
+    showToast('已暫停，再按「系統音」繼續', 'success');
+    return;
+  }
+  // FRESH START.
+  stopAllSpeech();
+  const md = state.summaryLastText;
+  const text = md ? stripMdForSpeech(md) : '';
+  if (!text) { showToast(i18n.t('summary.speak_nothing'), 'warning'); return; }
+  sapiSpeed = parseFloat((state.config && state.config.tts_speed) || '1.15') || 1.15;
+  sapiVoiceName = (state.config && state.config.sapi_voice) || 'auto';
+  sapiText = text;
+  sapiElapsed = 0;
+  sapiActive = true;
+  sapiPaused = false;
+  mygo.call('TTSService.SapiSpeak', text, sapiVoiceName, String(sapiSpeed))
+    .then(() => {
+      if (!sapiActive) return;
+      const est = sapiEstSeconds(text, sapiSpeed);
+      sapiStopTimer();
+      sapiTimer = setTimeout(() => { if (sapiActive) sapiFinish(); }, est * 1000);
+    })
+    .catch(e => {
+      console.warn('SAPI 朗讀失敗，改用 Web Speech API：', e);
+      showToast('Online 語音不可用，改用 Windows 系統音：' + e.message, 'warning');
+      sapiActive = false;
+      sysSpeak(text, speechToken, String(sapiSpeed));
+    });
+}
+
+function stopSapi() {
+  if (sapiActive) sapiFinish();
+}
+
+// One-stop: halt every voice source (Edge TTS segments, Web Speech API,
+// SAPI Online-Natural) regardless of which engine is active.
+function stopAllSpeech() {
+  stopSpeaking();
+  stopSapi();
+}
+
+async function speakSummary() {
   if (state.summarySpeaking) { stopSpeaking(); return; }
   const md = state.summaryLastText;
   const text = md ? stripMdForSpeech(md) : '';
@@ -1142,17 +1359,79 @@ function speakSummary() {
   state.summaryLastSpeechText = text;
   const voice = (state.config && state.config.tts_voice) || 'auto';
   const speed = (state.config && state.config.tts_speed) || '1.15';
-  // 1) Synthesize the configured narrator voice + speed via Edge TTS — the
-  //    user's chosen 角色/速度; male preferred by default.
-  // 2) Fall back to the browser/system voice if the service is unreachable.
   const token = speechToken;
+  const lang = summaryLangCode();
   state.summarySpeaking = true;
+  ttsReady = false;
+  ttsSynthTextKey = text;
   setSpeakLabel(i18n.t('summary.synth'));
-  mygo.call('TTSService.Synthesize', text, summaryLangCode(), voice, speed)
-    .then(b64 => {
+  updateSpeakBtnState();
+
+  // Split into chunks: first chunk is very short for fast synthesis,
+  // rest are larger since they're synthesized in background.
+  const chunks = splitForSpeech(text);
+  if (!chunks.length) { stopSpeaking(); return; }
+
+  // Step 1: synthesize the first chunk ONLY. (mygo calls are serialized on
+  // the Go side, so calling two SynthesizeOne at once would make the first
+  // .then() wait for BOTH — defeating the whole point of streaming.)
+  mygo.call('TTSService.SynthesizeOne', chunks[0], lang, voice, speed)
+    .then(seg => {
       if (token !== speechToken) return;
-      if (!b64) throw new Error('empty audio');
-      playNeural(b64, text, token, speed);
+
+      ttsSegs = [{
+        audio: new Audio('data:audio/mpeg;base64,' + seg.audio_base64),
+        text: chunks[0],
+        dur: (seg.duration_ms || 0) / 1000,
+        cached: seg.cached
+      }];
+      ttsIndex = 0;
+      ttsPaused = false;
+
+      // UI setup
+      const tl = document.getElementById('ttsTimeline');
+      const pb = document.getElementById('summaryPauseBtn');
+      if (tl) tl.style.display = 'flex';
+      if (pb) pb.style.display = '';
+      const seek = document.getElementById('ttsSeek');
+      if (seek) seek.value = 0;
+
+      // Step 2: start playing segment 1 immediately.
+      playIndex(0, token, text, speed);
+
+      // Step 3: NOW synthesize the remaining chunks in the background, one
+      // by one. Because we start with chunk[1] the moment chunk[0] begins
+      // playing, segment 2 is usually ready well before segment 1 ends.
+      let chain = Promise.resolve();
+      for (let idx = 1; idx < chunks.length; idx++) {
+        const i = idx;
+        chain = chain.then(() => {
+          if (token !== speechToken) return;
+          return mygo.call('TTSService.SynthesizeOne', chunks[i], lang, voice, speed)
+            .then(s => {
+              if (token !== speechToken) return;
+              ttsSegs[i] = {
+                audio: new Audio('data:audio/mpeg;base64,' + s.audio_base64),
+                text: chunks[i],
+                dur: (s.duration_ms || 0) / 1000,
+                cached: s.cached
+              };
+            })
+            .catch(e => {
+              if (token !== speechToken) return;
+              console.warn('Edge TTS chunk ' + (i + 1) + ' failed, skipping:', e);
+            });
+        });
+      }
+      chain.then(() => {
+        if (token !== speechToken) return;
+        ttsReady = true;
+        updateSpeakBtnState();
+      });
+
+      // Start timeline updates
+      if (ttsTimelineTimer) clearInterval(ttsTimelineTimer);
+      ttsTimelineTimer = setInterval(updateTimeline, 250);
     })
     .catch(e => {
       if (token !== speechToken) return;
@@ -1160,6 +1439,47 @@ function speakSummary() {
       showToast(i18n.t('summary.neural_unavailable'), 'warning');
       sysSpeak(text, token, speed);
     });
+}
+
+function playIndex(i, token, text, speed) {
+  if (token !== speechToken) return;
+  if (i >= ttsSegs.length) {
+    if (token === speechToken) {
+      if (ttsTimelineTimer) { clearInterval(ttsTimelineTimer); ttsTimelineTimer = null; }
+      const tl = document.getElementById('ttsTimeline');
+      const pb = document.getElementById('summaryPauseBtn');
+      if (tl) tl.style.display = 'none';
+      if (pb) pb.style.display = 'none';
+      summaryAudio = null;
+      stopSpeaking();
+    }
+    return;
+  }
+  const seg = ttsSegs[i];
+  // Segment may still be synthesizing in the background; wait a beat and
+  // retry (bounded) so a slow or failed chunk never blocks playback.
+  if (!seg || !seg.audio) {
+    seg._retry = (seg && seg._retry) || 0;
+    if (seg._retry < 40) {
+      seg._retry++;
+      setTimeout(() => playIndex(i, token, text, speed), 100);
+      return;
+    }
+    // Too slow or failed — skip this segment and continue with the next one
+    // so the rest of the read-aloud still plays.
+    console.warn('TTS segment ' + (i + 1) + ' not ready after retries, skipping');
+    playIndex(i + 1, token, text, speed);
+    return;
+  }
+  ttsIndex = i;
+  const a = seg.audio;
+  summaryAudio = a;
+  a.onended = () => { if (token === speechToken) playIndex(i + 1, token, text, speed); };
+  a.onerror = () => { if (token !== speechToken) return; playIndex(i + 1, token, text, speed); };
+  a.play().catch(() => {
+    if (token === speechToken) { a.onended = null; playIndex(i + 1, token, text, speed); }
+  });
+  updateTimeline();
 }
 
 // toTree converts an indented markdown list (as emitted by the LLM inside the
@@ -1542,6 +1862,8 @@ function applySettingsToUI(cfg) {
   if (ttsVoiceSel) ttsVoiceSel.value = cfg.tts_voice || 'auto';
   const ttsSpeedSel = document.getElementById('ttsSpeed');
   if (ttsSpeedSel) ttsSpeedSel.value = cfg.tts_speed || '1.15';
+  const sapiVoiceSel = document.getElementById('sapiVoice');
+  if (sapiVoiceSel) sapiVoiceSel.value = cfg.sapi_voice || 'auto';
   fillTTSVoices(cfg.summary_lang || 'zh-Hant', cfg.tts_voice || 'auto');
   const llmStatus = document.getElementById('llmStatus');
   if (llmStatus) {
@@ -1603,6 +1925,7 @@ function collectSettingsFromUI() {
     summary_lang: document.getElementById('summaryLang').value || 'zh-Hant',
     summary_prompt: (document.getElementById('summaryPrompt').value || '').trim(),
     tts_voice: document.getElementById('ttsVoice') ? document.getElementById('ttsVoice').value : 'auto',
+    sapi_voice: document.getElementById('sapiVoice') ? document.getElementById('sapiVoice').value : 'auto',
     tts_speed: document.getElementById('ttsSpeed') ? document.getElementById('ttsSpeed').value : '1.15',
     prefer_quality: parseInt(document.getElementById('preferQuality').value),
     prefer_codec: document.getElementById('preferCodec').value,
@@ -2241,6 +2564,46 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindEvent('summaryClearBtn', 'click', doClear);
   bindEvent('summaryRegenBtn', 'click', doRegen);
   bindEvent('summarySpeakBtn', 'click', speakSummary);
+  bindEvent('summarySysSpeakBtn', 'click', speakWithSystem);
+  // One button stops every voice source: Edge TTS segments, Web Speech
+  // API, and the SAPI "Online (Natural)" engine.
+  bindEvent('summaryStopAllBtn', 'click', () => {
+    stopSpeaking(); // stops summaryAudio + sysSpeak + SAPI
+    stopSapi();     // hard SAPI flush (safety, SapiStop is called again)
+    showToast(i18n.t('summary.stop_all') + ' ✓', 'success');
+  });
+  bindEvent('summaryPauseBtn', 'click', () => {
+    if (!summaryAudio) return;
+    if (summaryAudio.paused) {
+      summaryAudio.play();
+      ttsPaused = false;
+    } else {
+      summaryAudio.pause();
+      ttsPaused = true;
+    }
+    const label = document.querySelector('#summaryPauseBtn span[data-i18n]');
+    if (label) label.textContent = ttsPaused ? i18n.t('summary.resume') : i18n.t('summary.pause');
+  });
+  const seekEl = document.getElementById('ttsSeek');
+  if (seekEl) {
+    seekEl.addEventListener('input', () => { ttsSeeking = true; });
+    seekEl.addEventListener('change', () => {
+      ttsSeeking = false;
+      if (!summaryAudio || !ttsSegs.length) return;
+      let target = parseFloat(seekEl.value) || 0;
+      let idx = 0, acc = 0;
+      for (let i = 0; i < ttsSegs.length; i++) {
+        const d = ttsSegs[i].dur || 0;
+        if (target < acc + d || i === ttsSegs.length - 1) { idx = i; break; }
+        acc += d;
+      }
+      const within = target - acc;
+      summaryAudio.currentTime = Math.max(0, Math.min(within, (ttsSegs[idx].dur || 1)));
+      ttsIndex = idx;
+      if (!summaryAudio.paused) summaryAudio.play().catch(() => {});
+      updateTimeline();
+    });
+  }
   bindEvent('llmListModelsBtn', 'click', async () => {
     const base = (document.getElementById('llmBaseUrl').value || '').trim();
     const key = (document.getElementById('llmApiKey').value || '').trim();
@@ -2259,6 +2622,45 @@ document.addEventListener('DOMContentLoaded', async () => {
       btn.disabled = false;
     }
   });
+
+  // SAPI voice-engine status: show whether the Yunyang neural voice is
+  // available, and fill the curated neural-voice picker (one male + one
+  // female per language; all other SAPI tokens stay hidden).
+  async function refreshSapiStatus() {
+    const status = document.getElementById('sapiStatus');
+    const warn = document.getElementById('sapiWarn');
+    const sel = document.getElementById('sapiVoice');
+    if (!status || !warn) return;
+    let found = false;
+    let voices = [];
+    try {
+      found = await mygo.call('TTSService.SapiHasYunyang');
+      voices = await mygo.call('TTSService.SapiVoices');
+      if (!Array.isArray(voices)) voices = [];
+    } catch (e) {
+      console.warn('SAPI 偵測失敗：', e);
+    }
+    if (found) {
+      status.className = 'ok';
+      status.textContent = i18n.t('settings.sapi_yes');
+      warn.style.display = 'none';
+    } else {
+      status.className = 'warn';
+      status.textContent = i18n.t('settings.sapi_no');
+      warn.style.display = 'block';
+    }
+    if (sel) {
+      // Keep the currently selected option; mark unavailable voices.
+      const cur = sel.value;
+      sel.innerHTML = '<option value="auto" data-i18n="settings.sapi_voice_auto">自動（雲揚）</option>' +
+        voices.map(v =>
+          `<option value="${v.id}" ${!v.found ? 'disabled' : ''}>${escapeHtml(v.label)}${v.found ? '' : '（未安裝）'}</option>`
+        ).join('');
+      sel.value = cur && [...sel.options].some(o => o.value === cur && !o.disabled) ? cur : 'auto';
+    }
+  }
+  refreshSapiStatus();
+  bindEvent('sapiRescanBtn', 'click', refreshSapiStatus);
 
   const browseMpvBtn = document.getElementById('browseMpvBtn');
   if (browseMpvBtn) {

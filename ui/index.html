@@ -178,9 +178,16 @@
     .summary-content .kq { color:var(--accent); font-weight:700; background:var(--bg-card); background:color-mix(in srgb, var(--accent) 12%, transparent); border-radius:4px; padding:0 3px; }
     .summary-content blockquote { margin:0 0 16px; padding:8px 16px; border-left:3px solid var(--border-hover); color:var(--fg-muted); border-radius:0 8px 8px 0; }
     .summary-content pre.summary-diagram { background:var(--bg-card); border:1px solid var(--border); border-radius:12px; padding:16px 18px; font-family:"Cascadia Mono","Consolas",monospace; font-size:16px; line-height:1.85; overflow-x:auto; white-space:pre; }
+    .btn.tts-ready { border-color:#22c55e; color:#22c55e; box-shadow:0 0 8px rgba(34,197,94,.35); }
+    .tts-timeline { display:flex; align-items:center; gap:8px; margin:0 auto 20px; padding:8px 14px; background:var(--bg-card); border:1px solid var(--border); border-radius:100px; width:fit-content; font-variant-numeric:tabular-nums; font-size:12px; color:var(--fg-muted); }
+    .tts-timeline input[type=range] { flex:1; max-width:420px; accent-color:var(--accent); }
     .summary-content .sk { height:16px; border-radius:8px; margin:16px 0; background:var(--bg-card); background:linear-gradient(90deg, var(--bg-card) 25%, var(--border) 50%, var(--bg-card) 75%); background-size:200% 100%; animation:summary-shimmer 1.1s linear infinite; }
     .summary-content .sk.w40 { width:40%; }
     .summary-content .sk.w70 { width:70%; }
+    #sapiEngineRow .setting-control { gap:6px; }
+    #sapiStatus.ok { color:#22c55e; }
+    #sapiStatus.warn { color:#e8a33d; }
+    #sapiStatus.ok, #sapiStatus.warn { font-weight:600; }
     @keyframes summary-shimmer { to { background-position:-200% 0; } }
     .summary-error-card, .summary-cleared-card { display:flex; gap:16px; align-items:flex-start; padding:24px 26px; background:var(--bg-card); border:1px solid var(--border); border-radius:14px; }
     .summary-error-card { background:color-mix(in srgb, var(--error) 8%, var(--bg-card)); border-color:color-mix(in srgb, var(--error) 40%, var(--border)); }
@@ -637,8 +644,14 @@
           <button class="btn btn-secondary" id="summaryBackBtn" data-i18n="summary.back">返回</button>
           <h2 class="section-title" data-i18n="summary.title">AI 影片總結</h2>
           <div class="section-actions">
+            <button class="btn btn-secondary" id="summarySysSpeakBtn" title="使用 Windows 內建語音朗讀">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;vertical-align:-2px;margin-right:6px;"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M7 20h10M9 16v4M15 16v4"/></svg><span data-i18n="summary.sys_speak">系統音</span>
+            </button>
             <button class="btn btn-secondary" id="summarySpeakBtn">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;vertical-align:-2px;margin-right:6px;"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></svg><span data-i18n="summary.speak">朗讀</span>
+            </button>
+            <button class="btn btn-secondary" id="summaryStopAllBtn" title="停止所有語音（系統音＋朗讀）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;vertical-align:-2px;margin-right:6px;"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span data-i18n="summary.stop_all">停止</span>
             </button>
             <button class="btn btn-secondary" id="summaryClearBtn" data-i18n="summary.clear">清除 AI 總結</button>
             <button class="btn btn-primary" id="summaryRegenBtn" data-i18n="summary.regen">再次總結</button>
@@ -647,6 +660,14 @@
         <div class="summary-page">
           <article class="summary-hero" id="summaryMeta"></article>
           <div class="summary-timing" id="summaryTiming"></div>
+          <div id="ttsTimeline" class="tts-timeline" style="display:none;">
+            <button class="btn btn-secondary" id="summaryPauseBtn" style="font-size:14px;padding:2px 10px;">
+              <span data-i18n="summary.pause">暫停</span>
+            </button>
+            <span id="ttsTimeCur">0:00</span>
+            <input type="range" id="ttsSeek" min="0" max="1" step="0.1" value="0" style="flex:1;">
+            <span id="ttsTimeTotal">0:00</span>
+          </div>
           <article class="summary-content" id="summaryContent"></article>
           <div class="summary-footer" id="summaryFooter"></div>
         </div>
@@ -978,6 +999,23 @@
                 <select class="setting-select" id="ttsVoice">
                   <option value="auto" data-i18n="settings.tts_voice_auto">自動（男聲優先）</option>
                 </select>
+              </div>
+            </div>
+            <div class="setting-row" id="sapiEngineRow">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="settings.sapi_title">語音引擎</span>
+                <span class="setting-label-desc" data-i18n="settings.sapi_desc">「系統音」使用 Windows SAPI 5 語音；安裝 NaturalVoiceSAPIAdapter 可解鎖 Yunyang 等自然神經語音</span>
+              </div>
+              <div class="setting-control" style="display:flex;flex-direction:column;gap:6px;min-width:320px;">
+                <span id="sapiStatus" style="font-size:13px;"></span>
+                <div id="sapiWarn" style="display:none;font-size:13px;color:#e8a33d;line-height:1.5;">
+                  <span data-i18n="settings.sapi_warn">偵測不到 Yunyang 自然語音</span>
+                  <a class="setting-link" href="https://github.com/gexgd0419/NaturalVoiceSAPIAdapter" target="_blank" style="color:var(--accent);margin-left:4px;" data-i18n="settings.sapi_link">下載安裝（請選 64-bit）</a>
+                </div>
+                <select class="setting-select" id="sapiVoice" style="min-width:320px;">
+                  <option value="auto" data-i18n="settings.sapi_voice_auto">自動（雲揚）</option>
+                </select>
+                <button class="btn btn-secondary" id="sapiRescanBtn" style="align-self:flex-start;" data-i18n="settings.sapi_rescan">重新偵測</button>
               </div>
             </div>
             <div class="setting-row">

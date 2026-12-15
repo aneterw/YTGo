@@ -35,6 +35,17 @@ $tagStr = $tags -join " "
 
 Write-Host "`nBuilding with tags: $tagStr" -ForegroundColor Yellow
 
+# Embed the Windows icon: compile icon.rc -> rsrc.syso with windres, then
+# build the package (the .syso in the dir is linked automatically) so
+# ytgo.exe carries its icon in Explorer.
+if (Test-Path ".\icon.rc") {
+    Write-Host "Compiling icon.rc -> rsrc.syso..." -ForegroundColor Gray
+    windres -O coff icon.rc -o rsrc.syso
+    if (-not (Test-Path ".\rsrc.syso")) {
+        Write-Warning "windres failed — exe will ship without the custom icon"
+    }
+}
+
 # Build. -H windowsgui hides the console window for official builds; the
 # dev/debug build keeps it so log output is visible.
 $ldflags = "-s -w -X main.buildID=$Version"

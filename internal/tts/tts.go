@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -17,9 +18,12 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
@@ -324,13 +328,21 @@ func synthesizeAll(ctx context.Context, text, voice string, rate float64) ([]byt
 // the default 1.15).
 func Synthesize(ctx context.Context, text, lang, voice, speed string) (string, error) {
 	rate := parseSpeed(speed)
+	audio, err := synthesizeVoiceChain(ctx, text, lang, voice, rate)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(audio), nil
+}
+
+// synthesizeVoiceChain tries the voice preference chain (preferred voice
+// first, then the language fallback list in case one is rate-limited).
+func synthesizeVoiceChain(ctx context.Context, text, lang, voice string, rate float64) ([]byte, error) {
 	list, ok := voices[lang]
 	if !ok {
 		list = voices["zh-Hant"]
 	}
 	if voice != "" && voice != "auto" {
-		// Preferred voice first, then the language fallback chain in case it
-		// is rate-limited.
 		list = append([]string{voice}, list...)
 	}
 	var lastErr error
@@ -340,10 +352,209 @@ func Synthesize(ctx context.Context, text, lang, voice, speed string) (string, e
 			lastErr = err
 			continue
 		}
-		return base64.StdEncoding.EncodeToString(audio), nil
+		return audio, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("沒有可用的 TTS 語音")
 	}
-	return "", fmt.Errorf("Edge TTS 合成失敗: %w", lastErr)
+	return nil, fmt.Errorf("Edge TTS 合成失敗: %w", lastErr)
+}
+
+// SpeechSegment is one playable unit of a split summary: its text plus the
+// base64-encoded mp3 (and a rough duration in ms so the UI can build a
+// seekable timeline without parsing mp3 headers).
+type SpeechSegment struct {
+	Text       string `json:"text"`
+	AudioBase64 string `json:"audio_base64"`
+	DurationMs int    `json:"duration_ms"`
+	Cached     bool   `json:"cached"`
+}
+
+// ttsCacheDir is the on-disk cache of synthesized segments:
+// %APPDATA%/YTGo/tts/<sha256(voice|speed|text)>.mp3.
+func ttsCacheDir() string {
+	roaming := os.Getenv("APPDATA")
+	if roaming == "" {
+		roaming = filepath.Join(os.TempDir(), "YTGo")
+	}
+	return filepath.Join(roaming, "YTGo", "tts")
+}
+
+func cacheKey(voice, speed, text string) string {
+	h := sha256.Sum256([]byte(voice + "|" + speed + "|" + text))
+	return hex.EncodeToString(h[:])[:16]
+}
+
+// estimateDurationMs gives the UI a play-length for a segment. CJK narration
+// runs roughly 4 chars/sec at 1.0x; Latin text faster (~14 words/sec). The
+// figure is only used for the seek slider, so an estimate is fine.
+func estimateDurationMs(text string, rate float64) int {
+	rate = math.Max(rate, 0.5)
+	cjk, other := 0, 0
+	for _, r := range text {
+		switch {
+		case r >= 0x2E80 && r <= 0x9FFF, r >= 0xF900 && r <= 0xFAFF, r >= 0x3040 && r <= 0x30FF:
+			cjk++
+		case unicode.IsSpace(r):
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+			other++
+		}
+	}
+	secs := float64(cjk)*0.25 + float64(other)/14.0
+	if secs <= 0 {
+		secs = 0.3
+	}
+	return int(secs / rate * 1000)
+}
+
+// SplitForSpeech splits plain text into the chunks the UI synthesizes one by
+// one: the first chunk is short (~200 chars) for a fast start, the rest are
+// merged up to ~500 chars. Returns [] (no split needed) when the text is
+// short enough for a single request.
+func SplitForSpeech(text string) []string {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) <= ttsMaxChunkBytes {
+		return nil
+	}
+	parts := strings.Split(trimmed, "\n")
+	var chunks []string
+	first := true
+	var cur strings.Builder
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		limit := 200
+		if !first {
+			limit = 500
+		}
+		for len(p) > limit {
+			cut := lastWordBoundary(p, limit)
+			chunks = append(chunks, p[:cut])
+			p = strings.TrimLeft(p[cut:], " ")
+			first = false
+		}
+		if p == "" {
+			continue
+		}
+		if cur.Len() > 0 && cur.Len()+len(p) <= (200*3) {
+			cur.WriteString(" ")
+		} else if !first && cur.Len() > 0 {
+			// close the current non-first chunk and start fresh
+		}
+		if first && cur.Len() == 0 {
+			cur.WriteString(p)
+			if cur.Len() >= 200 {
+				chunks = append(chunks, cur.String())
+				cur.Reset()
+				first = false
+			}
+			continue
+		}
+		if cur.Len()+len(p) > 500 && cur.Len() > 0 {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+		cur.WriteString(p)
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	if len(chunks) <= 1 {
+		return nil
+	}
+	return chunks
+}
+
+// lastWordBoundary finds the last space or CJK sentence break at or before
+// limit, so a chunk never ends mid-word.
+func lastWordBoundary(s string, limit int) int {
+	if limit >= len(s) {
+		return len(s)
+	}
+	window := s[:limit]
+	cut := strings.LastIndexAny(window, "。！？.!?\n ")
+	if cut <= 0 {
+		// Fall back to a rune boundary so we never split a UTF-8 character.
+		cut = limit
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+	}
+	return cut
+}
+
+// SynthesizeOne synthesizes a single text chunk with Edge TTS and returns a
+// SpeechSegment. Results are cached on disk so re-reading the same summary
+// (or the same chunk after a restart) is instant.
+func SynthesizeOne(ctx context.Context, text, lang, voice, speed string) (SpeechSegment, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return SpeechSegment{}, fmt.Errorf("沒有可朗讀的文字")
+	}
+	rate := parseSpeed(speed)
+	list, ok := voices[lang]
+	if !ok {
+		list = voices["zh-Hant"]
+	}
+	if voice != "" && voice != "auto" {
+		list = append([]string{voice}, list...)
+	}
+	key := cacheKey(voice, speed, text)
+	dir := ttsCacheDir()
+	path := filepath.Join(dir, key+".mp3")
+	if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+		return SpeechSegment{
+			Text:        text,
+			AudioBase64: base64.StdEncoding.EncodeToString(data),
+			DurationMs:  estimateDurationMs(text, rate),
+			Cached:      true,
+		}, nil
+	}
+	var lastErr error
+	for _, v := range list {
+		audio, err := synthesizeAll(ctx, text, v, rate)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		_ = os.MkdirAll(dir, 0o755)
+		if werr := os.WriteFile(path, audio, 0o644); werr != nil {
+			log.Printf("[tts] cache write %s: %v", key, werr)
+		}
+		return SpeechSegment{
+			Text:        text,
+			AudioBase64: base64.StdEncoding.EncodeToString(audio),
+			DurationMs:  estimateDurationMs(text, rate),
+			Cached:      false,
+		}, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("沒有可用的 TTS 語音")
+	}
+	return SpeechSegment{}, fmt.Errorf("Edge TTS 合成失敗: %w", lastErr)
+}
+
+// ClearCache deletes every cached tts mp3 (used when the user clears the
+// summary so a re-read synthesizes fresh audio).
+func ClearCache() error {
+	dir := ttsCacheDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var firstErr error
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

@@ -13,6 +13,7 @@ import (
 
 	"ytgo/internal/config"
 	"ytgo/internal/llm"
+	"ytgo/internal/tts"
 	"ytgo/internal/yt"
 )
 
@@ -200,6 +201,7 @@ func (r *SummaryResult) fillFromMeta(metaPath string) {
 
 // ClearSummary removes the cached AI summary for a video so the next
 // Summarize call regenerates it (useful after switching to a better model).
+// Also clears the TTS audio cache so a re-read synthesizes fresh audio.
 func (SummaryService) ClearSummary(ctx context.Context, videoID string) error {
 	videoID = strings.TrimSpace(videoID)
 	if videoID == "" {
@@ -210,6 +212,9 @@ func (SummaryService) ClearSummary(ctx context.Context, videoID string) error {
 		if err := os.Remove(filepath.Join(dir, f)); err != nil && !os.IsNotExist(err) {
 			log.Printf("[summary] remove %s: %v", f, err)
 		}
+	}
+	if err := tts.ClearCache(); err != nil {
+		log.Printf("[summary] clear tts cache: %v", err)
 	}
 	return nil
 }

@@ -2,7 +2,7 @@
 ; Build: ISCC installer\YTGo.iss  (from the repo root, after running build.ps1 -Version 0.7.0 -Installer)
 
 #define MyAppName "YTGo"
-#define MyAppVersion "0.7.0"
+#define MyAppVersion "0.7.2"
 #define MyAppPublisher "aneterw"
 #define MyAppURL "https://github.com/aneterw/YTGo"
 #define MyAppExeName "ytgo.exe"

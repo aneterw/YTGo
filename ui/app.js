@@ -1253,12 +1253,15 @@ let sapiTimer = null;       // end-of-text timer (estimated duration)
 function sapiEstSeconds(text, speed) {
   const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
   const other = text.length - cjk;
-  return (cjk / 4.2 + other / 14) / (speed || 1.15);
+  // Empirically, the Online (Natural) SAPI proxy speaks Chinese at about
+  // 3 chars/sec at 1.0× speed. CJK chars dominate; Latin/digits are much
+  // faster (~14 chars/sec).
+  return (cjk / 3 + other / 14) / (speed || 1.15);
 }
 
 // Next resume point: the end of the last sentence that should be finished.
 function sapiResumeCut(text, elapsedSec, speed) {
-  const targetChars = Math.floor(elapsedSec * 4.2 * (speed || 1.15));
+  const targetChars = Math.floor(elapsedSec * 3 * (speed || 1.15));
   const PUNCT = /[。！？.!?；;\n]/g;
   let cut = -1;
   for (const m of text.slice(0, Math.min(targetChars + 60, text.length)).matchAll(PUNCT)) {
@@ -1325,6 +1328,7 @@ function speakWithSystem() {
   sapiElapsed = 0;
   sapiActive = true;
   sapiPaused = false;
+  console.log('[sapi] 送出 SapiSpeak: ' + text.length + ' 字，前 200 字：' + text.slice(0, 200));
   mygo.call('TTSService.SapiSpeak', text, sapiVoiceName, String(sapiSpeed))
     .then(() => {
       if (!sapiActive) return;

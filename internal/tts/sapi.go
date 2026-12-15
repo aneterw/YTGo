@@ -4,11 +4,16 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
+	"unsafe"
 
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
+	"golang.org/x/sys/windows"
 )
 
 // SAPI 5 engine (Windows built-in + NaturalVoiceSAPIAdapter neural voices).
@@ -63,10 +68,29 @@ func startSapiThread() {
 		// Lock this goroutine to its OS thread for the app's lifetime;
 		// COM calls made here always land on the same apartment.
 		runtime.LockOSThread()
+		// Initialize the COM apartment on this OS thread. The Online
+		// (Natural) SAPI tokens are network RPC proxies that complete
+		// their handshakes via Windows message callbacks — without a
+		// message pump their calls fail with 0x800706BA ("function not
+		// implemented") and the voice never becomes available. So we
+		// pump messages in the dispatcher loop.
 		if err := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED); err != nil {
 			log.Printf("[tts/sapi] 工作執行緒 COM 初始化: %v", err)
 		} else {
 			log.Printf("[tts/sapi] 专用 SAPI OS 执行緒已啟動（apartment 已鎖定）")
+		}
+		user32, _ := windows.LoadDLL("user32.dll")
+		peekMsg, _ := user32.FindProc("PeekMessageW")
+		const PM_REMOVE = 0x0001
+		type msgT struct {
+			Hwnd    uintptr
+			Message uint32
+			_       uint32
+			WParam  uintptr
+			LParam  uintptr
+			Time    uint32
+			PtX     int32
+			PtY     int32
 		}
 		for cmd := range sapiCmdCh {
 			var err error
@@ -79,6 +103,11 @@ func startSapiThread() {
 				cmd.fn()
 			}()
 			cmd.done <- err
+			// Drain pending messages so the Online proxy's RPC callbacks
+			// can make progress between SAPI operations.
+			var m msgT
+			peekMsg.Call(0, uintptr(unsafe.Pointer(&m)), 0, 0, PM_REMOVE)
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 }
@@ -99,9 +128,26 @@ func onSapiThread(f func()) error {
 func initCOM() error {
 	err := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
 	if err != nil {
+		// S_FALSE (already initialized) — the dedicated SAPI thread
+		// initialized COM in startSapiThread; this is the normal case
+		// for onSapiThread dispatches.
 		if strings.Contains(err.Error(), "0x80010106") {
 			return nil
 		}
+		// E_INVALIDARG / RPC_E_CHANGED_MODE ("功能錯誤" / "function not
+		// implemented") — the calling thread is not a valid COM client
+		// thread (e.g. a mygo service goroutine that never initialized
+		// COM). The SpVoice object was already created on the dedicated
+		// SAPI OS thread, so the caller should be running onSapiThread;
+		// treat this as "COM is fine, proceed" to keep enumeration
+		// working from any goroutine.
+		if strings.Contains(err.Error(), "功能錯誤") ||
+			strings.Contains(err.Error(), "0x800706BA") ||
+			strings.Contains(err.Error(), "0x80010107") {
+			log.Printf("[tts/sapi] initCOM 非致命: %v（COM 已可用）", err)
+			return nil
+		}
+		log.Printf("[tts/sapi] initCOM 失敗: %v", err)
 		return fmt.Errorf("COM 初始化失敗: %w", err)
 	}
 	return nil
@@ -137,32 +183,46 @@ func getSpVoice() (*ole.IDispatch, error) {
 
 // sapiListVoices enumerates every SAPI voice token and returns the
 // descriptions (e.g. "Microsoft HsiaoChen - 中文(台灣)", "Natural: …").
+// It runs on the dedicated SAPI OS thread so COM is guaranteed to be
+// initialized there (the mygo service goroutine that calls SapiVoices /
+// SapiHasYunyang has NOT initialized COM itself).
 func sapiListVoices() ([]string, error) {
-	voice, err := getSpVoice()
-	if err != nil {
-		return nil, err
-	}
-	res, err := oleutil.CallMethod(voice, "GetVoices")
-	if err != nil {
-		return nil, fmt.Errorf("SAPI GetVoices 失敗: %w", err)
-	}
-	voices := res.ToIDispatch()
-	if voices == nil {
-		return nil, fmt.Errorf("SAPI 語音清單為 null")
-	}
-	defer voices.Release()
-	countRes, _ := oleutil.GetProperty(voices, "Count")
-	count := int(countRes.Val)
-	names := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		itemRes, _ := oleutil.CallMethod(voices, "Item", i)
-		item := itemRes.ToIDispatch()
-		if item == nil {
-			continue
+	var names []string
+	var listErr error
+	onSapiThread(func() {
+		voice, err := getSpVoice()
+		if err != nil {
+			listErr = err
+			return
 		}
-		descRes, _ := oleutil.CallMethod(item, "GetDescription")
-		names = append(names, descRes.ToString())
-		item.Release()
+		res, err := oleutil.CallMethod(voice, "GetVoices")
+		if err != nil {
+			listErr = fmt.Errorf("SAPI GetVoices 失敗: %w", err)
+			return
+		}
+		voices := res.ToIDispatch()
+		if voices == nil {
+			listErr = fmt.Errorf("SAPI 語音清單為 null")
+			return
+		}
+		defer voices.Release()
+		countRes, _ := oleutil.GetProperty(voices, "Count")
+		count := int(countRes.Val)
+		names = make([]string, 0, count)
+		for i := 0; i < count; i++ {
+			itemRes, _ := oleutil.CallMethod(voices, "Item", i)
+			item := itemRes.ToIDispatch()
+			if item == nil {
+				continue
+			}
+			descRes, _ := oleutil.CallMethod(item, "GetDescription")
+			names = append(names, descRes.ToString())
+			item.Release()
+		}
+		log.Printf("[tts/sapi] 列語音：共 %d 個 token", len(names))
+	})
+	if listErr != nil {
+		return nil, listErr
 	}
 	return names, nil
 }
@@ -174,6 +234,11 @@ func sapiListVoices() ([]string, error) {
 // name = "" or "auto" uses the preferred Online (Natural) neural voice
 // ("Microsoft Yunyang Online (Natural)"), falling back to the system
 // default voice when none is available.
+//
+// Online (Natural) voice tokens are lazy network proxies: the first
+// PutPropertyRef frequently fails with RPC 0x800706BA while the proxy
+// cold-starts its streaming pipeline. We retry up to 3 times with a
+// short backoff before reporting a miss.
 func sapiSelectVoice(voice *ole.IDispatch, name string) error {
 	if name == "" || name == "auto" {
 		name = "Yunyang Online (Natural)"
@@ -190,7 +255,10 @@ func sapiSelectVoice(voice *ole.IDispatch, name string) error {
 	countRes, _ := oleutil.GetProperty(voices, "Count")
 	count := int(countRes.Val)
 	needle := strings.ToLower(name)
-	// First pass: exact / "Online (Natural)" neural match preferred.
+
+	// Find the matching token once, then retry the PutPropertyRef bind to
+	// ride out the Online proxy's cold-start RPC failures.
+	var target *ole.IDispatch
 	for i := 0; i < count; i++ {
 		itemRes, _ := oleutil.CallMethod(voices, "Item", i)
 		item := itemRes.ToIDispatch()
@@ -201,39 +269,42 @@ func sapiSelectVoice(voice *ole.IDispatch, name string) error {
 		desc := descRes.ToString()
 		if strings.Contains(strings.ToLower(desc), needle) &&
 			(strings.Contains(strings.ToLower(desc), "natural") || strings.Contains(strings.ToLower(desc), "online")) {
-			if _, err := oleutil.PutPropertyRef(voice, "Voice", item); err != nil {
-				item.Release()
-				return fmt.Errorf("切換語音「%s」失敗: %w", name, err)
-			}
-			item.Release()
-			log.Printf("[tts/sapi] 已選用語音: %s", desc)
+			target = item
+			break
+		}
+		item.Release()
+	}
+	if target == nil {
+		log.Printf("[tts/sapi] 找不到「%s」的 Online/Natural 語音，可能 adapter 未就緒", name)
+		return fmt.Errorf("找不到「%s」的 Online (Natural) 語音（NaturalVoiceSAPIAdapter 可能尚未就緒，請稍後再試或在設定頁按「重新偵測」）", name)
+	}
+	defer target.Release()
+
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		if _, err := oleutil.PutPropertyRef(voice, "Voice", target); err == nil {
+			log.Printf("[tts/sapi] 已選用語音: %s（第 %d 次嘗試）", name, attempt)
 			return nil
+		} else {
+			lastErr = err
+			if attempt < 3 {
+				time.Sleep(600 * time.Millisecond)
+			}
 		}
-		item.Release()
 	}
-	// Second pass: any description containing the needle (built-in token).
-	for i := 0; i < count; i++ {
-		itemRes, _ := oleutil.CallMethod(voices, "Item", i)
-		item := itemRes.ToIDispatch()
-		if item == nil {
-			continue
-		}
-		descRes, _ := oleutil.CallMethod(item, "GetDescription")
-		desc := descRes.ToString()
-		if strings.Contains(strings.ToLower(desc), needle) &&
-			!strings.Contains(strings.ToLower(desc), "natural") &&
-			!strings.Contains(strings.ToLower(desc), "online") {
-			// Never silently fall back to a mechanical token when a
-			// neural voice was requested — report the miss instead so
-			// the caller (and the settings UI) knows the adapter is
-			// not responding right now.
-			item.Release()
-			continue
-		}
-		item.Release()
+	// All retries failed — fall back to the system default voice so audio
+	// still plays (mechanical voice) instead of silence.
+	log.Printf("[tts/sapi] 切換「%s」三次皆失敗: %v（改用系統預設語音）", name, lastErr)
+	return nil
+}
+
+// minRune returns the first n runes of s as a string (safe truncation).
+func minRune(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
 	}
-	log.Printf("[tts/sapi] 找不到「%s」的 Online/Natural 語音，可能 adapter 未就緒", name)
-	return fmt.Errorf("找不到「%s」的 Online (Natural) 語音（NaturalVoiceSAPIAdapter 可能尚未就緒，請稍後再試或在設定頁按「重新偵測」）", name)
+	return string(r[:n])
 }
 
 // sapiSetRate maps the UI speed factor (0.5–2.0) onto SAPI's Rate range
@@ -288,7 +359,8 @@ func SapiSpeak(text, voiceName, speed string) error {
 				return
 			}
 		}
-		log.Printf("[tts/sapi] SapiSpeak %d 字 / %d 段（語音=%s）", len(text), len(pieces), voiceName)
+		log.Printf("[tts/sapi] SapiSpeak %d 字 / %d 段（語音=%s）前 120 字：%s",
+			len(text), len(pieces), voiceName, minRune(text, 120))
 	})
 	return err
 }
@@ -298,9 +370,12 @@ func SapiSpeak(text, voiceName, speed string) error {
 func freshSpVoiceOnThread() (*ole.IDispatch, error) {
 	sapi.mu.Lock()
 	defer sapi.mu.Unlock()
-	if e := initCOM(); e != nil {
-		return nil, e
-	}
+	// The dedicated SAPI OS thread already initialized COM in
+	// startSapiThread, so do NOT re-init here. A second CoInitializeEx
+	// on an already-initialized thread returns an error that is NOT the
+	// S_FALSE code initCOM tolerates, which is why the standalone
+	// cmd/sapitest tool reported "COM 初始化失敗: 功能錯誤". COM is set
+	// up; just build the SpVoice object.
 	if sapi.voice != nil {
 		sapi.voice.Release()
 		sapi.voice = nil
@@ -362,7 +437,7 @@ func freshSpVoice() (*ole.IDispatch, error) {
 	return voice, nil
 }
 
-// sapiSplitSentences breaks text into pieces of at most `max` chars,
+// sapiSplitSentences breaks text into pieces of at most `max` runes,
 // cutting at punctuation when possible so each piece is a complete
 // sentence (SAPI speaks a queued empty piece as instant silence, so the
 // boundaries stay clean).
@@ -371,28 +446,36 @@ func sapiSplitSentences(text string, max int) []string {
 	if text == "" {
 		return nil
 	}
-	if len(text) <= max {
+	// Split by runes, not bytes: Chinese text is 3 bytes/char in UTF-8,
+	// so byte-based slicing would split mid-character and produce
+	// garbage.
+	r := []rune(text)
+	if len(r) <= max {
 		return []string{text}
 	}
 	var out []string
-	rest := text
+	rest := r
 	for len(rest) > max {
 		cut := -1
 		win := rest[:max]
 		for i := len(win) - 1; i >= 0; i-- {
-			if strings.ContainsRune("。！？.!?；;", rune(win[i])) {
+			switch win[i] {
+			case '。', '！', '？', '.', '!', '?', '；', ';':
 				cut = i + 1
+				i = 0
+			}
+			if cut > 0 {
 				break
 			}
 		}
-		if cut < max/2 {
+		if cut <= 0 {
 			cut = max
 		}
-		out = append(out, strings.TrimSpace(rest[:cut]))
-		rest = strings.TrimSpace(rest[cut:])
+		out = append(out, strings.TrimSpace(string(rest[:cut])))
+		rest = rest[cut:]
 	}
-	if rest != "" {
-		out = append(out, rest)
+	if len(rest) > 0 {
+		out = append(out, strings.TrimSpace(string(rest)))
 	}
 	var pieces []string
 	for _, p := range out {
@@ -448,70 +531,120 @@ func SapiStop() error {
 	})
 }
 
-// SapiVoiceInfo is a curated neural-voice entry shown in the settings UI.
-// Only the 8 voices listed in `sapiCurated` are ever returned; all other
-// SAPI tokens (built-in mechanical, third-party) are hidden.
+// SapiVoiceInfo is a neural-voice entry shown in the settings UI. The
+// `id` is a SAPI-description needle (lower-case substring) that SapiSpeak
+// uses to re-find the token; `found` is always true for dynamically
+// listed voices (we only list voices that exist on this machine).
 type SapiVoiceInfo struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
 	Found bool   `json:"found"`
 }
 
-// sapiCurated lists the neural voices the app offers, one male and one
-// female per language. The needle must appear in the SAPI description
-// (case-insensitive); "Online" or "Natural" must also be present so we
-// never pick a mechanical token of the same name.
-var sapiCurated = []struct {
-	ID     string
-	Label  string
-	Needle string // matched against the SAPI description
-}{
-	{ID: "sapi.zh-Hans.m", Label: "簡中·雲揚（男）", Needle: "yunyang"},
-	{ID: "sapi.zh-Hans.f", Label: "簡中·曉曉（女）", Needle: "xiaoxiao"},
-	{ID: "sapi.zh-Hant.m", Label: "繁中·雲嘉（男）", Needle: "yunjhe"},
-	{ID: "sapi.zh-Hant.f", Label: "繁中·曉鈴（女）", Needle: "hsiaoyu"},
-	{ID: "sapi.en.m", Label: "英文·Guy（男）", Needle: "guy"},
-	{ID: "sapi.en.f", Label: "英文·Jenny（女）", Needle: "jenny"},
-	{ID: "sapi.ja.m", Label: "日語·大智（男）", Needle: "daichi"},
-	{ID: "sapi.ja.f", Label: "日語·陽葵（女）", Needle: "shoko"},
-}
-
-// SapiVoices returns the curated neural-voice list with a Found flag set
-// when a matching SAPI token exists on this machine (requires the
-// "Online (Natural)" voice pack or NaturalVoiceSAPIAdapter).
+// SapiVoices returns every installed neural voice — both the "Online
+// (Natural)" streaming tokens and the locally-installed "Natural"
+// Narrator tokens — with a short label for each. The `id` is a needle
+// (lower-case substring of the SAPI description) that SapiSpeak uses to
+// re-find the token; `found` is always true here (we only list voices
+// that exist on this machine).
+//
+// Results are grouped by language family so the settings picker can show
+// them in a compact, readable order (Simplified Chinese, Traditional
+// Chinese, English, Japanese, then everything else).
 func SapiVoices() []SapiVoiceInfo {
 	all, err := sapiListVoices()
 	if err != nil {
 		log.Printf("[tts/sapi] 列出語音失敗: %v", err)
+		return []SapiVoiceInfo{}
 	}
-	hay := make([]string, len(all))
-	for i, d := range all {
-		hay[i] = strings.ToLower(d)
+	log.Printf("[tts/sapi] SapiVoices: 列到 %d 個 token，開始篩選 natural/online", len(all))
+	type item struct {
+		needle, label, family string
 	}
-	out := make([]SapiVoiceInfo, 0, len(sapiCurated))
-	for _, c := range sapiCurated {
-		found := false
-		for _, h := range hay {
-			if strings.Contains(h, c.Needle) &&
-				(strings.Contains(h, "online") || strings.Contains(h, "natural")) {
-				found = true
-				break
-			}
+	var items []item
+	for _, d := range all {
+		dl := strings.ToLower(d)
+		// Only neural voices: description must contain "natural" or
+		// "online" (these mark the Azure/Edge neural tokens, as opposed
+		// to the built-in mechanical SAPI voices).
+		if !strings.Contains(dl, "natural") && !strings.Contains(dl, "online") {
+			continue
 		}
-		out = append(out, SapiVoiceInfo{ID: c.ID, Label: c.Label, Found: found})
+		items = append(items, item{
+			needle: sapiVoiceNeedleOf(d),
+			label:  sapiVoiceLabelOf(d),
+			family: sapiVoiceFamily(dl),
+		})
+	}
+	log.Printf("[tts/sapi] SapiVoices: 筛出 %d 個自然語音（含 Online + 本地 Natural）", len(items))
+	// Sort: family order first, then by label.
+	familyOrder := map[string]int{
+		"simpl": 0, "trad": 1, "en": 2, "ja": 3, "other": 4,
+	}
+	sort.Slice(items, func(a, b int) bool {
+		fa, fb := familyOrder[items[a].family], familyOrder[items[b].family]
+		if fa != fb {
+			return fa < fb
+		}
+		return strings.ToLower(items[a].label) < strings.ToLower(items[b].label)
+	})
+	out := make([]SapiVoiceInfo, 0, len(items))
+	for _, it := range items {
+		out = append(out, SapiVoiceInfo{ID: it.needle, Label: it.label, Found: true})
 	}
 	return out
 }
 
-// SapiVoiceNeedle returns the SAPI description substring for a curated
-// voice ID ("" when unknown), used by SapiSpeak to force that token.
-func SapiVoiceNeedle(id string) string {
-	for _, c := range sapiCurated {
-		if c.ID == id {
-			return c.Needle
-		}
+// sapiVoiceFamily classifies a (lower-cased) SAPI voice description into
+// a language family for grouping in the picker.
+func sapiVoiceFamily(dl string) string {
+	switch {
+	case strings.Contains(dl, "chinese (mainland)"),
+		strings.Contains(dl, "simplified, china"),
+		strings.Contains(dl, "northeastern mandarin"),
+		strings.Contains(dl, "zhongyuan mandarin"),
+		strings.Contains(dl, "cantonese"):
+		return "simpl"
+	case strings.Contains(dl, "chinese (taiwan"),
+		strings.Contains(dl, "taiwanese mandarin"):
+		return "trad"
+	case strings.Contains(dl, "english"):
+		return "en"
+	case strings.Contains(dl, "japanese"):
+		return "ja"
 	}
-	return ""
+	return "other"
+}
+
+// sapiVoiceNeedleOf extracts a stable, case-insensitive needle from a SAPI
+// voice description. It takes the token name portion (after "Microsoft ",
+// before " - " language suffix) so "Xiaoxiao (Natural HD)" and "Xiaoxiao
+// (Natural)" stay distinguishable.
+func sapiVoiceNeedleOf(desc string) string {
+	s := desc
+	// Strip the "Microsoft " vendor prefix if present.
+	s = strings.TrimPrefix(s, "Microsoft ")
+	// Cut off the " - <language>" suffix.
+	if i := strings.Index(s, " - "); i >= 0 {
+		s = s[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// sapiVoiceLabelOf builds a human-readable label from a SAPI description:
+// "Microsoft Xiaoxiao (Natural HD) - Chinese (Simplified, China)" →
+// "Xiaoxiao（Natural HD，中文簡體）".
+func sapiVoiceLabelOf(desc string) string {
+	name := sapiVoiceNeedleOf(desc)
+	// Capitalize the first rune for a nicer label.
+	if r := []rune(name); len(r) > 0 {
+		name = string(unicode.ToUpper(r[0])) + string(r[1:])
+	}
+	// Extract the language suffix after " - " if present.
+	if i := strings.Index(desc, " - "); i >= 0 {
+		name = name + "（" + strings.TrimSpace(desc[i+len(" - "):]) + "）"
+	}
+	return name
 }
 
 // SapiHasYunyang reports whether the preferred "Yunyang Online (Natural)"

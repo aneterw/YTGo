@@ -56,8 +56,9 @@ func (TTSService) ClearCache() error {
 // (system voices plus NaturalVoiceSAPIAdapter neural voices such as
 // HsiaoChen / YunJhe). It plays directly on the audio device — no mp3
 // synthesis, near-zero latency. `voice` is a SAPI description substring
-// (e.g. "HsiaoChen", "Natural") or ""/"auto" for the preferred Yunyang
-// voice. `speed` is the UI speed factor ("1.15").
+// (the needle returned by SapiVoices, e.g. "xiaoxiao (natural hd)") or
+// ""/"auto" for the preferred Yunyang voice. `speed` is the UI speed
+// factor ("1.15").
 //
 // The call returns immediately after the speech is queued; the frontend
 // polls SapiState() to detect the natural end of playback.
@@ -66,11 +67,8 @@ func (TTSService) SapiSpeak(ctx context.Context, text, voice, speed string) erro
 	if text == "" {
 		return fmt.Errorf("沒有可朗讀的文字")
 	}
-	// A curated voice ID (e.g. "sapi.zh-Hans.m") is translated to the SAPI
-	// description substring; "auto"/"" keeps the Yunyang default.
-	if tts.SapiVoiceNeedle(voice) != "" {
-		voice = tts.SapiVoiceNeedle(voice)
-	}
+	// `voice` is already a SAPI description needle (from SapiVoices) or
+	// "auto"/"" — pass it straight to the engine.
 	return tts.SapiSpeak(text, voice, speed)
 }
 

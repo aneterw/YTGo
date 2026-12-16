@@ -17,8 +17,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -149,6 +151,21 @@ func httpGet(ctx context.Context, apiURL string, headers map[string]string) ([]b
 	return data, nil
 }
 
+// curlGet 用 curl.exe 子進程發 GET 請求（TLS 指紋跟 Go 不同，較不容易被 Google 限流 429）。
+func curlGet(ctx context.Context, apiURL string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "curl.exe",
+		"-s", "-S", "--max-time", "15",
+		"-H", "User-Agent: Mozilla/5.0",
+		apiURL,
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("curl: %w", err)
+	}
+	return out, nil
+}
+
 // --- Google ---------------------------------------------------------------
 
 // GoogleTranslateForTest exports googleTranslate for benchmarking.
@@ -169,7 +186,7 @@ func googleTranslate(ctx context.Context, from, to string, lines []string) (map[
 		q := url.QueryEscape(strings.Join(chunk.lines, "\n"))
 		u := fmt.Sprintf("https://translate.googleapis.com/translate_a/single?client=gtx&sl=%s&tl=%s&dt=t&q=%s",
 			url.QueryEscape(from), url.QueryEscape(to), q)
-		data, err := httpGet(ctx, u, map[string]string{"User-Agent": browserUA})
+		data, err := curlGet(ctx, u)
 		if err != nil {
 			return out, err
 		}
@@ -231,7 +248,7 @@ func googleOne(ctx context.Context, from, to, text string) (string, error) {
 	q := url.QueryEscape(text)
 	u := fmt.Sprintf("https://translate.googleapis.com/translate_a/single?client=gtx&sl=%s&tl=%s&dt=t&q=%s",
 		url.QueryEscape(from), url.QueryEscape(to), q)
-	data, err := httpGet(ctx, u, map[string]string{"User-Agent": browserUA})
+	data, err := curlGet(ctx, u)
 	if err != nil {
 		return "", err
 	}
@@ -684,10 +701,10 @@ func translateWith(
 
 	// Build the parallel worker set with weighted buckets (i%10). Target
 	// ratios when all services are configured:
-	//   Google 10% (bucket 0)
-	//   DeepL  20% (buckets 1,2)
-	//   Microsoft 20% (buckets 3,4)
-	//   Caiyun  50% (buckets 5-9)
+	//   Google 20% (buckets 0,1)
+	//   Caiyun 40% (buckets 2-5)
+	//   Microsoft 20% (buckets 6,7)
+	//   DeepL 20% (buckets 8,9)
 	// If a service is not configured, its buckets are merged into Caiyun.
 	deeplOn := deepLCfg.IsValid()
 	microsoftOn := microsoftCfg.IsValid()
@@ -706,23 +723,23 @@ func translateWith(
 	}
 
 	svcs := []wsvc{
-		{name: "google", fn: google, buckets: map[int]bool{0: true}},
+		{name: "google", fn: google, buckets: map[int]bool{0: true, 1: true}},
 	}
 	if deeplOn {
-		svcs = append(svcs, wsvc{name: "deepl", fn: deeplFn, buckets: map[int]bool{1: true, 2: true}})
+		svcs = append(svcs, wsvc{name: "deepl", fn: deeplFn, buckets: map[int]bool{8: true, 9: true}})
 	}
 	if microsoftOn {
-		svcs = append(svcs, wsvc{name: "microsoft", fn: microsoftFn, buckets: map[int]bool{3: true, 4: true}})
+		svcs = append(svcs, wsvc{name: "microsoft", fn: microsoftFn, buckets: map[int]bool{6: true, 7: true}})
 	}
-	// Caiyun takes buckets 5-9 plus any buckets whose service is missing.
-	caiyunBuckets := map[int]bool{5: true, 6: true, 7: true, 8: true, 9: true}
+	// Caiyun takes buckets 2-5 plus any buckets whose service is missing.
+	caiyunBuckets := map[int]bool{2: true, 3: true, 4: true, 5: true}
 	if !deeplOn {
-		caiyunBuckets[1] = true
-		caiyunBuckets[2] = true
+		caiyunBuckets[8] = true
+		caiyunBuckets[9] = true
 	}
 	if !microsoftOn {
-		caiyunBuckets[3] = true
-		caiyunBuckets[4] = true
+		caiyunBuckets[6] = true
+		caiyunBuckets[7] = true
 	}
 	svcs = append(svcs, wsvc{name: "caiyun", fn: caiyun, buckets: caiyunBuckets})
 

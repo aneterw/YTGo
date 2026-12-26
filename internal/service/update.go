@@ -18,6 +18,7 @@ import (
 	"ytgo/internal/xproc"
 
 	"github.com/egoist/mygo"
+	"golang.org/x/sys/windows/registry"
 )
 
 // UpdateService implements the in-app updater: it queries GitHub Releases for
@@ -289,17 +290,44 @@ func downloadToFile(ctx context.Context, url, version string, total int64) error
 	return f.Sync()
 }
 
+// installedExePath resolves where the Inno Setup package deploys ytgo.exe by
+// reading the uninstall entry's InstallLocation. Returns "" when YTGo was never
+// installed via the setup package (pure portable / temp runs), so callers can
+// fall back to the path of the running exe.
+func installedExePath() string {
+	const key = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F2C7A41-YTGO-4E70-9C2D-YTGO00000001}_is1`
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	loc, _, err := k.GetStringValue("InstallLocation")
+	if err != nil || loc == "" {
+		return ""
+	}
+	p := filepath.Join(loc, "ytgo.exe")
+	if fi, err := os.Stat(p); err != nil || fi.IsDir() {
+		return ""
+	}
+	return p
+}
+
 // launchInstallHelper writes a tiny .cmd helper and starts it hidden. The
 // helper waits one second (the app exits right after), runs the installer, and
-// always relaunches the app — after a successful upgrade it starts the new
-// build; if the user cancels UAC the old build comes back up.
+// relaunches the app: the installed copy after a successful upgrade (so
+// portable/temp launches also come back on the new build), or the original
+// path when the user cancels UAC or the install fails.
 func launchInstallHelper(setupPath, exePath string) error {
+	relaunch := installedExePath()
+	if relaunch == "" {
+		relaunch = exePath
+	}
 	batPath := filepath.Join(os.TempDir(), "ytgo-update-helper.cmd")
 	script := fmt.Sprintf("@echo off\r\n"+
 		"timeout /T 1 /NOBREAK >NUL\r\n"+
 		"start \"\" /WAIT %q /SILENT /SUPPRESSMSGBOXES\r\n"+
-		"start \"\" %q\r\n",
-		setupPath, exePath)
+		"if errorlevel 1 (start \"\" %q) else (start \"\" %q)\r\n",
+		setupPath, exePath, relaunch)
 	if err := os.WriteFile(batPath, []byte(script), 0o644); err != nil {
 		return err
 	}

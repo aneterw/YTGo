@@ -4,7 +4,7 @@
 
 param(
     [switch]$NoLibMpv,
-    [string]$Version = "0.7.3",
+    [string]$Version = "0.7.4",
     [string]$OutputDir = "dist",
     # Official (release) builds run in the GUI subsystem: no debug console
     # window. Use -Debug to keep a console for log inspection during dev.

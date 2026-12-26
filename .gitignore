@@ -26,4 +26,6 @@ Thumbs.db
 
 # Installer build output
 installer/out/
+tag/
+
 

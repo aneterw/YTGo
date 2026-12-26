@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -167,7 +169,7 @@ func getVideoInfo(ctx context.Context, videoID string, cookies map[string]string
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd := ytdlpCmd(ctx, args...)
 	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
@@ -239,7 +241,7 @@ func GetStreamURLs(ctx context.Context, videoID string, cookies map[string]strin
 	}
 	args = append(args, "--", videoID)
 
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd := ytdlpCmd(ctx, args...)
 	xproc.Hide(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -601,7 +603,7 @@ func DownloadSubtitleFile(ctx context.Context, videoID, lang string, auto bool, 
 	}
 	args = append(args, "--", videoID)
 
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd := ytdlpCmd(ctx, args...)
 	xproc.Hide(cmd)
 	out, runErr := cmd.CombinedOutput()
 	// Only trust the "newest" file when yt-dlp actually succeeded; on failure a
@@ -667,7 +669,7 @@ func DownloadSubtitleSelection(ctx context.Context, videoID string, manualLangs,
 			args = append(args, "--cache-dir", cacheDir)
 		}
 		args = append(args, "--", videoID)
-		cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+		cmd := ytdlpCmd(ctx, args...)
 		xproc.Hide(cmd)
 		if err := cmd.Run(); err != nil {
 			log.Printf("[Subtitles] yt-dlp %s failed for %s: %v", writeFlag, videoID, err)
@@ -773,7 +775,7 @@ func SubtitleStats() (int, int64) {
 }
 
 func GetSubtitle(ctx context.Context, subURL string) (string, error) {
-	cmd := exec.CommandContext(ctx, "yt-dlp", "--skip-download", "--write-sub", "--sub-format", "vtt", "--convert-subs", "vtt", "-o", "-", subURL)
+	cmd := ytdlpCmd(ctx, "--skip-download", "--write-sub", "--sub-format", "vtt", "--convert-subs", "vtt", "-o", "-", subURL)
 	xproc.Hide(cmd)
 	output, err := cmd.Output()
 	if err != nil {
@@ -811,19 +813,363 @@ func removeTempFile(path string) {
 	_ = cmd.Run()
 }
 
+var ytdlpPathMu sync.Mutex
+var ytdlpPathResolved string
+var safePathOnce sync.Once
+var safePathValue string
+
+// safePath returns PATH with entries that cannot be traversed (missing dirs or
+// junctions blocked by Windows 11 RedirectionGuard, WinError 448) removed, and
+// resolves remaining junctions to their real directories. yt-dlp scans PATH for
+// helper programs on startup and aborts with WinError 448 if any entry is an
+// untrusted mount point, even when yt-dlp.exe itself lives in the APP dir.
+func safePath() string {
+	safePathOnce.Do(func() {
+		var parts []string
+		seen := make(map[string]bool)
+		for _, entry := range filepath.SplitList(os.Getenv("PATH")) {
+			if entry == "" {
+				continue
+			}
+			real, ok := resolvePath(entry)
+			if !ok {
+				continue
+			}
+			key := strings.ToLower(real)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			parts = append(parts, real)
+		}
+		safePathValue = strings.Join(parts, string(os.PathListSeparator))
+	})
+	return safePathValue
+}
+
+// resolvePath walks each component of p, replacing junctions/symlinks with
+// their real target. filepath.EvalSymlinks does not resolve Windows junctions
+// when the traversal is blocked by RedirectionGuard, so Readlink per component
+// is needed to eliminate untrusted mount points from the child's PATH.
+func resolvePath(p string) (string, bool) {
+	vol := filepath.VolumeName(p)
+	cur := vol
+	if cur != "" && !strings.HasSuffix(cur, string(os.PathSeparator)) {
+		cur += string(os.PathSeparator)
+	}
+	rest := strings.TrimPrefix(filepath.Clean(p), vol)
+	for _, part := range strings.Split(rest, string(os.PathSeparator)) {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		for i := 0; i < 8; i++ {
+			target, err := os.Readlink(cur)
+			if err != nil {
+				if _, statErr := os.Stat(cur); statErr != nil {
+					return "", false
+				}
+				break
+			}
+			if target == "" {
+				return "", false
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+		}
+	}
+	if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
+		return "", false
+	}
+	return cur, true
+}
+
+func cleanYtdlpEnv() []string {
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "PATH="+safePath())
+}
+
+// ytdlpPath resolves a working yt-dlp executable. PATH alone is unreliable:
+// a user's PATH can contain an early directory whose yt-dlp shim is broken or
+// missing (e.g. a stale scoop mingw bin), so exec.LookPath returns a path that
+// fails at exec time with WinError 448. Priority:
+//   1. APP directory (yt-dlp.exe shipped with YTGo, user can download it there)
+//   2. PATH (standard install — most users just need yt-dlp on PATH)
+//   3. Common install locations as fallback
+// Each candidate is validated with --version before being adopted.
+func ytdlpPath() string {
+	ytdlpPathMu.Lock()
+	defer ytdlpPathMu.Unlock()
+	if ytdlpPathResolved != "" {
+		return ytdlpPathResolved
+	}
+
+	var candidates []string
+
+	// 1) APP directory: ship yt-dlp.exe alongside ytgo.exe so users are fully
+	//    independent of PATH and broken shims.
+	if exe, err := os.Executable(); err == nil {
+		appDir := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(appDir, "yt-dlp.exe"))
+	}
+
+	// 2) PATH: standard install, scanned only through traversable directories.
+	for _, dir := range filepath.SplitList(safePath()) {
+		if dir == "" {
+			continue
+		}
+		for _, name := range []string{"yt-dlp.exe", "yt-dlp.cmd", "yt-dlp.bat"} {
+			candidates = append(candidates, filepath.Join(dir, name))
+		}
+	}
+
+	// 3) Common install locations as fallback when PATH resolution returns a
+	// broken shim or nothing at all.
+	// scoop shims (most common portable install)
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		candidates = append(candidates, filepath.Join(local, "scoop", "shims", "yt-dlp.exe"))
+	}
+	// Python user script installs (multiple versions possible)
+	for _, py := range []string{"Python311", "Python312", "Python313", "Python314"} {
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			candidates = append(candidates, filepath.Join(local, "Programs", py, "Scripts", "yt-dlp.exe"))
+		}
+	}
+
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if _, err := os.Stat(c); os.IsNotExist(err) {
+			continue
+		}
+		if _, ok := runYtdlpVersion(c); ok {
+			ytdlpPathResolved = c
+			log.Printf("[yt-dlp] resolved executable: %s", c)
+			return c
+		}
+	}
+
+	log.Printf("[yt-dlp] no working yt-dlp executable found; falling back to bare 'yt-dlp'")
+	ytdlpPathResolved = "yt-dlp"
+	return "yt-dlp"
+}
+
+// ResetYtdlpPath clears the cached executable path so a newly downloaded or
+// manually installed yt-dlp.exe is picked up without restarting the app.
+func ResetYtdlpPath() {
+	ytdlpPathMu.Lock()
+	ytdlpPathResolved = ""
+	ytdlpPathMu.Unlock()
+}
+
+func runYtdlpVersion(path string) (string, bool) {
+	cmd := exec.Command(path, "--version")
+	cmd.Env = cleanYtdlpEnv()
+	xproc.Hide(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(out)), true
+}
+
+// ytdlpCmd builds an exec.Cmd using the resolved yt-dlp executable so every
+// invocation uses a validated path rather than PATH-order luck.
+func ytdlpCmd(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, ytdlpPath(), args...)
+	cmd.Env = cleanYtdlpEnv()
+	xproc.Hide(cmd)
+	return cmd
+}
+
 func IsYTDLPAvailable() bool {
-	_, err := exec.LookPath("yt-dlp")
-	return err == nil
+	_, ok := runYtdlpVersion(ytdlpPath())
+	return ok
 }
 
 func GetYTDLPVersion() string {
-	cmd := exec.Command("yt-dlp", "--version")
-	xproc.Hide(cmd)
-	output, err := cmd.Output()
-	if err != nil {
+	v, ok := runYtdlpVersion(ytdlpPath())
+	if !ok {
 		return "unknown"
 	}
-	return strings.TrimSpace(string(output))
+	return v
+}
+
+// YtdlpAppDir returns the directory that holds the running YTGo executable, so
+// callers can place yt-dlp.exe next to it.
+func YtdlpAppDir() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Dir(exe)
+	}
+	return ""
+}
+
+// YtdlpStatus reports whether a working yt-dlp is available, its resolved path,
+// and its version string.
+type YtdlpStatus struct {
+	Available bool   `json:"available"`
+	Path      string `json:"path"`
+	Version   string `json:"version"`
+	AppDir    string `json:"app_dir"`
+}
+
+// GetYtdlpStatus returns the current yt-dlp availability and version.
+func GetYtdlpStatus() YtdlpStatus {
+	path := ytdlpPath()
+	ver, ok := runYtdlpVersion(path)
+	if !ok {
+		ResetYtdlpPath()
+		path = ytdlpPath()
+		ver, ok = runYtdlpVersion(path)
+	}
+	if !ok {
+		ver = "unknown"
+	}
+	return YtdlpStatus{
+		Available: ok,
+		Path:      path,
+		Version:   ver,
+		AppDir:    YtdlpAppDir(),
+	}
+}
+
+// DownloadYtdlp fetches the latest yt-dlp Windows executable from GitHub and
+// writes it to dstPath. progress receives bytes received / total.
+func DownloadYtdlp(ctx context.Context, dstPath string, progress func(received, total int64)) error {
+	req, err := http.NewRequestWithContext(ctx, "GET",
+		"https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "YTGo")
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GitHub API: HTTP %d", resp.StatusCode)
+	}
+
+	var rel struct {
+		TagName string `json:"tag_name"`
+		Assets  []struct {
+			Name            string `json:"name"`
+			BrowserDownload string `json:"browser_download_url"`
+			Size            int64  `json:"size"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+		return err
+	}
+
+	var assetURL string
+	var assetSize int64
+	for _, a := range rel.Assets {
+		if a.Name == "yt-dlp.exe" {
+			assetURL = a.BrowserDownload
+			assetSize = a.Size
+			break
+		}
+	}
+	if assetURL == "" {
+		return fmt.Errorf("release %s has no yt-dlp.exe asset", rel.TagName)
+	}
+
+	if err := downloadFile(ctx, assetURL, dstPath, assetSize, progress); err != nil {
+		return err
+	}
+	return nil
+}
+
+func downloadFile(ctx context.Context, url, dstPath string, total int64, progress func(received, total int64)) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "YTGo")
+
+	client := &http.Client{Timeout: 0}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download: HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > 0 {
+		total = resp.ContentLength
+	}
+
+	dir := filepath.Dir(dstPath)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".yt-dlp-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	buf := make([]byte, 64*1024)
+	var received int64
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := tmp.Write(buf[:n]); werr != nil {
+				tmp.Close()
+				return werr
+			}
+			received += int64(n)
+			if progress != nil {
+				progress(received, total)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			tmp.Close()
+			return rerr
+		}
+	}
+	if total > 0 && received != total {
+		tmp.Close()
+		return fmt.Errorf("download incomplete: %d/%d bytes", received, total)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	var replaceErr error
+	for i := 0; i < 10; i++ {
+		replaceErr = os.Rename(tmpPath, dstPath)
+		if replaceErr == nil {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return fmt.Errorf("無法取代 %s（檔案正被其他程式使用）: %w", dstPath, replaceErr)
 }
 
 func FormatDuration(seconds float64) string {

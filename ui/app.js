@@ -48,7 +48,15 @@ const i18n = {
       this.apply();
     });
   },
-  t(key) { return this.strings[key] || key; },
+  t(key, vars) {
+    let s = this.strings[key] || key;
+    if (vars) {
+      for (const k of Object.keys(vars)) {
+        s = s.replace(new RegExp('\\{' + k + '\\}', 'g'), vars[k]);
+      }
+    }
+    return s;
+  },
   apply() {
     document.querySelectorAll('[data-i18n]').forEach(el => {
       const key = el.dataset.i18n;
@@ -2420,6 +2428,7 @@ function formatDuration(sec) {
 // About page's 檢查更新 button) is the only place that actually installs.
 const updater = { info: null, polling: 0 };
 let currentBuildID = '';
+const ytdlp = { status: null, polling: 0 };
 
 function fetchUpdateInfo() {
   return mygo.call('UpdateService.CheckForUpdate').then(info => {
@@ -2523,6 +2532,202 @@ function runStartupUpdateCheck() {
   }).catch(() => {});
 }
 
+// ---- yt-dlp detection / download ----
+
+async function fetchYtdlpStatus() {
+  try {
+    const s = await mygo.call('SettingsService.GetYtdlpStatus');
+    ytdlp.status = s;
+    renderYtdlpStatus(s);
+    return s;
+  } catch (e) {
+    console.log('[yt-dlp] status fetch failed:', e);
+    return null;
+  }
+}
+
+function renderYtdlpStatus(s) {
+  const desc = document.getElementById('ytdlpStatusDesc');
+  const btn = document.getElementById('ytdlpDownloadBtn');
+  const progressWrap = document.getElementById('ytdlpProgressWrap');
+  const bar = document.getElementById('ytdlpProgressBar');
+  const pctText = document.getElementById('ytdlpProgressText');
+  const errEl = document.getElementById('ytdlpError');
+  if (!desc || !btn) return;
+
+  if (s.available) {
+    desc.textContent = `${i18n.t('ytdlp.status_available')} · ${i18n.t('ytdlp.version', { version: s.version || '?' })}`;
+    btn.style.display = 'none';
+    progressWrap.style.display = 'none';
+    errEl.style.display = 'none';
+    desc.style.color = '';
+  } else {
+    desc.textContent = i18n.t('ytdlp.status_missing');
+    desc.style.color = 'var(--error)';
+    btn.style.display = '';
+    btn.disabled = false;
+    btn.textContent = i18n.t('ytdlp.download_btn');
+    progressWrap.style.display = 'none';
+    errEl.style.display = 'none';
+    if (bar) { bar.style.width = '0%'; }
+    if (pctText) pctText.textContent = '0%';
+  }
+}
+
+function resetYtdlpDialog(errMsg) {
+  if (ytdlp.polling) { clearInterval(ytdlp.polling); ytdlp.polling = 0; }
+  const btn = document.getElementById('ytdlpModalInstallBtn');
+  const skipBtn = document.getElementById('ytdlpModalSkipBtn');
+  if (btn) { btn.disabled = false; btn.textContent = i18n.t('ytdlp.install_btn'); }
+  if (skipBtn) skipBtn.disabled = false;
+  const errEl = document.getElementById('ytdlpModalError');
+  if (errMsg) { errEl.textContent = `${i18n.t('ytdlp.download_failed', { error: errMsg })}`; errEl.style.display = ''; }
+  else { errEl.style.display = 'none'; }
+  const bar = document.getElementById('ytdlpModalProgressBar');
+  const pct = document.getElementById('ytdlpModalProgressText');
+  if (bar) bar.style.width = '0%';
+  if (pct) pct.textContent = '0%';
+}
+
+function openYtdlpModal(text) {
+  const tEl = document.getElementById('ytdlpModalText');
+  if (tEl) tEl.textContent = text || i18n.t('ytdlp.install_prompt');
+  const progWrap = document.getElementById('ytdlpModalProgressWrap');
+  if (progWrap) progWrap.style.display = 'none';
+  const errEl = document.getElementById('ytdlpModalError');
+  if (errEl) errEl.style.display = 'none';
+  const bar = document.getElementById('ytdlpModalProgressBar');
+  const pct = document.getElementById('ytdlpModalProgressText');
+  if (bar) bar.style.width = '0%';
+  if (pct) pct.textContent = '0%';
+  showModal('ytdlpModal');
+}
+
+function startYtdlpDownload() {
+  const btn = document.getElementById('ytdlpModalInstallBtn');
+  const skipBtn = document.getElementById('ytdlpModalSkipBtn');
+  const progWrap = document.getElementById('ytdlpModalProgressWrap');
+  const bar = document.getElementById('ytdlpModalProgressBar');
+  const pct = document.getElementById('ytdlpModalProgressText');
+  const errEl = document.getElementById('ytdlpModalError');
+
+  if (btn) { btn.disabled = true; btn.textContent = i18n.t('ytdlp.downloading', { percent: 0 }); }
+  if (skipBtn) skipBtn.disabled = true;
+  if (errEl) errEl.style.display = 'none';
+  if (progWrap) progWrap.style.display = '';
+  if (bar) bar.style.width = '0%';
+  if (pct) pct.textContent = '0%';
+
+  mygo.call('SettingsService.DownloadYtdlp').then(r => {
+    if (ytdlp.polling) { clearInterval(ytdlp.polling); ytdlp.polling = 0; }
+    if (btn) { btn.textContent = i18n.t('ytdlp.download_done'); btn.disabled = false; }
+    if (skipBtn) skipBtn.disabled = false;
+    if (progWrap) progWrap.style.display = 'none';
+    fetchYtdlpStatus();
+    showToast(i18n.t('ytdlp.download_done'), 'success');
+  }).catch(err => {
+    resetYtdlpDialog(err.message || String(err));
+  });
+
+  if (ytdlp.polling) clearInterval(ytdlp.polling);
+  ytdlp.polling = setInterval(() => {
+    mygo.call('SettingsService.GetYtdlpDownloadProgress').then(p => {
+      const pc = Math.max(0, Math.min(100, Math.round(p.percent || 0)));
+      if (bar) bar.style.width = pc + '%';
+      if (pct) pct.textContent = i18n.t('ytdlp.downloading', { percent: pc });
+      if (btn) btn.textContent = i18n.t('ytdlp.downloading', { percent: pc });
+      if (p.error) { resetYtdlpDialog(p.error); }
+      else if (p.done) {
+        if (ytdlp.polling) { clearInterval(ytdlp.polling); ytdlp.polling = 0; }
+        if (btn) { btn.textContent = i18n.t('ytdlp.download_done'); btn.disabled = false; }
+        if (skipBtn) skipBtn.disabled = false;
+      }
+    }).catch(() => {});
+  }, 400);
+}
+
+// Settings page yt-dlp download button
+function bindYtdlpSettings() {
+  const btn = document.getElementById('ytdlpDownloadBtn');
+  const progWrap = document.getElementById('ytdlpProgressWrap');
+  const bar = document.getElementById('ytdlpProgressBar');
+  const pct = document.getElementById('ytdlpProgressText');
+  const errEl = document.getElementById('ytdlpError');
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    if (ytdlp.status && ytdlp.status.available) return;
+    btn.disabled = true;
+    if (progWrap) progWrap.style.display = '';
+    if (bar) bar.style.width = '0%';
+    if (pct) pct.textContent = '0%';
+    if (errEl) errEl.style.display = 'none';
+    mygo.call('SettingsService.DownloadYtdlp').then(r => {
+      if (ytdlp.polling) { clearInterval(ytdlp.polling); ytdlp.polling = 0; }
+      btn.disabled = false;
+      if (progWrap) progWrap.style.display = 'none';
+      fetchYtdlpStatus();
+      showToast(i18n.t('ytdlp.download_done'), 'success');
+    }).catch(err => {
+      btn.disabled = false;
+      if (errEl) { errEl.textContent = `${i18n.t('ytdlp.download_failed', { error: err.message || String(err) })}`; errEl.style.display = ''; }
+    });
+    if (ytdlp.polling) clearInterval(ytdlp.polling);
+    ytdlp.polling = setInterval(() => {
+      mygo.call('SettingsService.GetYtdlpDownloadProgress').then(p => {
+        const pc = Math.max(0, Math.min(100, Math.round(p.percent || 0)));
+        if (bar) bar.style.width = pc + '%';
+        if (pct) pct.textContent = i18n.t('ytdlp.downloading', { percent: pc });
+        if (p.error) { btn.disabled = false; if (errEl) { errEl.textContent = p.error; errEl.style.display = ''; } }
+        else if (p.done) {
+          if (ytdlp.polling) { clearInterval(ytdlp.polling); ytdlp.polling = 0; }
+          btn.disabled = false;
+        }
+      }).catch(() => {});
+    }, 400);
+  });
+}
+
+// i18n helper: replace {key} placeholders
+function tpl(key, vars) {
+  return i18n.t(key, vars);
+}
+
+// ---- startup: check yt-dlp, prompt install if missing ----
+
+function runStartupYtdlpCheck() {
+  return fetchYtdlpStatus().then(s => {
+    if (!s || s.available) return;
+    const text = tpl('ytdlp.install_prompt');
+    openYtdlpModal(text);
+  }).catch(() => {});
+}
+
+// Poll yt-dlp latest version and prompt update if local is stale
+function runYtdlpUpdateCheck() {
+  const status = ytdlp.status;
+  if (!status || !status.available) return;
+  const local = String(status.version || '');
+  if (!/^\d+(\.\d+)*$/.test(local)) return;
+  fetch("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest", {
+    headers: { "User-Agent": "YTGo" }
+  }).then(r => r.json()).then(rel => {
+    const tag = rel && rel.tag_name ? String(rel.tag_name).replace(/^v/, '') : null;
+    if (!tag || !/^\d+(\.\d+)*$/.test(tag)) return;
+    const localParts = local.split('.').map(Number);
+    const tagParts = tag.split('.').map(Number);
+    let older = false;
+    for (let i = 0; i < Math.max(localParts.length, tagParts.length); i++) {
+      const a = localParts[i] || 0;
+      const b = tagParts[i] || 0;
+      if (a < b) { older = true; break; }
+      if (a > b) break;
+    }
+    if (older) {
+      openYtdlpModal(tpl('ytdlp.update_prompt', { version: tag }));
+    }
+  }).catch(() => {});
+}
+
 // Event listeners
 document.addEventListener('DOMContentLoaded', async () => {
   console.log('=== YTGo JS START ===');
@@ -2565,6 +2770,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindEvent('updateClose', 'click', () => hideModal('updateModal'));
   bindEvent('updateConfirmBtn', 'click', startUpdate);
   bindEvent('checkUpdateBtn', 'click', checkUpdatesFromSettings);
+
+  bindYtdlpSettings();
+  bindEvent('ytdlpModalClose', 'click', () => hideModal('ytdlpModal'));
+  bindEvent('ytdlpModalSkipBtn', 'click', () => hideModal('ytdlpModal'));
+  bindEvent('ytdlpModalInstallBtn', 'click', startYtdlpDownload);
+  document.getElementById('ytdlpDownloadBtn')?.addEventListener('click', () => { /* handled in bindYtdlpSettings */ });
+
+  // Check yt-dlp availability at startup; prompt install/update only after status is known.
+  runStartupYtdlpCheck().then(() => runYtdlpUpdateCheck());
 
   console.log('DEBUG: Script executing, about to check DOM');
   setTimeout(() => {

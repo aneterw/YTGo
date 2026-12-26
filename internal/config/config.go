@@ -60,6 +60,13 @@ type Config struct {
 	// DeepL Translator (BYOK - 選用備援)
 	DeepLKey      string `json:"deepl_key"`
 	DeepLEndpoint string `json:"deepl_endpoint"` // 可選，預設 api-free.deepl.com
+
+	// YtdlpPath lets the user override where yt-dlp.exe lives (e.g. inside the
+	// APP directory). Empty means auto-detect.
+	YtdlpPath string `json:"ytdlp_path"`
+	// YtdlpVersion records the yt-dlp version we last successfully resolved, so
+	// the frontend can show it and prompt updates when it goes stale.
+	YtdlpVersion string `json:"ytdlp_version"`
 }
 
 type OAuthToken struct {

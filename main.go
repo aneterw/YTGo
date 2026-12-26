@@ -27,7 +27,7 @@ var frontend embed.FS
 
 // var (not const) so build.ps1's -ldflags "-X main.buildID=..." can stamp
 // the release version; -X only overrides package-level string variables.
-var buildID = "0.7.3"
+var buildID = "0.7.4"
 
 func main() {
 	// app.log: keep a file copy of log output so post-mortem diagnosis is

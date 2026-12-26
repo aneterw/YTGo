@@ -764,6 +764,22 @@
                 <input type="text" class="setting-input" id="playerArgs2" placeholder="--fullscreen --no-border">
               </div>
             </div>
+            <div class="setting-row" id="ytdlpStatusRow">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="ytdlp.title">yt-dlp 影片下載器</span>
+                <span class="setting-label-desc" id="ytdlpStatusDesc"></span>
+              </div>
+              <div class="setting-control">
+                <button class="btn btn-secondary" id="ytdlpDownloadBtn" data-i18n="ytdlp.download_btn">下載最新 yt-dlp</button>
+                <div id="ytdlpProgressWrap" style="display:none;margin-top:8px;">
+                  <div style="height:8px;border-radius:4px;background:var(--bg-tertiary);overflow:hidden;">
+                    <div id="ytdlpProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s;"></div>
+                  </div>
+                  <div style="font-size:12.5px;color:var(--fg-muted);margin-top:6px;" id="ytdlpProgressText">0%</div>
+                </div>
+                <div id="ytdlpError" style="display:none;font-size:13px;color:var(--error);margin-top:6px;"></div>
+              </div>
+            </div>
           </div>
 
           <div class="settings-section" data-panel="account">
@@ -1444,6 +1460,29 @@
           <div style="display:flex;gap:8px;justify-content:flex-end;">
             <button class="btn btn-secondary" type="button" id="updateCancelBtn" data-i18n="dialog.cancel">取消</button>
             <button class="btn btn-primary" type="button" id="updateConfirmBtn" data-i18n="update.confirm">立即更新</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="ytdlpModal">
+      <div class="modal">
+        <div class="modal-header">
+          <h3 class="modal-title" data-i18n="ytdlp.title">yt-dlp 影片下載器</h3>
+          <button class="modal-close" id="ytdlpModalClose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div id="ytdlpModalText" style="font-size:14px;"></div>
+          <div id="ytdlpModalProgressWrap" style="display:none;">
+            <div style="height:8px;border-radius:4px;background:var(--bg-tertiary);overflow:hidden;">
+              <div id="ytdlpModalProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s;"></div>
+            </div>
+            <div style="font-size:12.5px;color:var(--fg-muted);margin-top:6px;" id="ytdlpModalProgressText">0%</div>
+          </div>
+          <div id="ytdlpModalError" style="display:none;font-size:13px;color:var(--error);"></div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button class="btn btn-secondary" type="button" id="ytdlpModalSkipBtn" data-i18n="ytdlp.skip_btn">暫不安裝（部分影片無法播放）</button>
+            <button class="btn btn-primary" type="button" id="ytdlpModalInstallBtn" data-i18n="ytdlp.install_btn">下載 yt-dlp</button>
           </div>
         </div>
       </div>

@@ -6,7 +6,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -17,6 +19,16 @@ import (
 )
 
 type SettingsService struct{}
+
+// downloadProgress tracks yt-dlp.exe download state for the UI progress bar.
+var downloadProgress struct {
+	mu       sync.Mutex
+	active   bool
+	done     bool
+	err      string
+	received int64
+	total    int64
+}
 
 // mainWindow is the app's main window, used as the parent for native dialogs
 // so they appear on top (a parent-less native picker can be hidden on Windows).
@@ -269,6 +281,82 @@ func (SettingsService) ClearSubtitles(ctx context.Context) (map[string]any, erro
 
 func (SettingsService) GetYTDLPVersion(ctx context.Context) (string, error) {
 	return yt.GetYTDLPVersion(), nil
+}
+
+// GetYtdlpStatus reports whether a working yt-dlp is available, its resolved
+// path, version, and the APP directory where yt-dlp.exe can be placed.
+func (SettingsService) GetYtdlpStatus(ctx context.Context) (yt.YtdlpStatus, error) {
+	return yt.GetYtdlpStatus(), nil
+}
+
+// DownloadYtdlp fetches the latest yt-dlp.exe from GitHub and writes it to the
+// APP directory next to ytgo.exe. progress is reported to the caller via the
+// returned map chunks (the frontend polls GetYtdlpDownloadProgress).
+func (SettingsService) DownloadYtdlp(ctx context.Context) (map[string]any, error) {
+	dst := filepath.Join(yt.YtdlpAppDir(), "yt-dlp.exe")
+	if dst == "" {
+		return nil, fmt.Errorf("無法取得 APP 目錄")
+	}
+
+	downloadProgress.mu.Lock()
+	downloadProgress.active = true
+	downloadProgress.done = false
+	downloadProgress.err = ""
+	downloadProgress.received = 0
+	downloadProgress.total = 0
+	downloadProgress.mu.Unlock()
+
+	received := int64(0)
+	var total int64
+	err := yt.DownloadYtdlp(ctx, dst, func(r, t int64) {
+		received = r
+		total = t
+		downloadProgress.mu.Lock()
+		downloadProgress.received = r
+		downloadProgress.total = t
+		downloadProgress.mu.Unlock()
+	})
+	if err != nil {
+		yt.ResetYtdlpPath()
+		downloadProgress.mu.Lock()
+		downloadProgress.active = false
+		downloadProgress.err = err.Error()
+		downloadProgress.mu.Unlock()
+		return nil, err
+	}
+
+	yt.ResetYtdlpPath()
+	downloadProgress.mu.Lock()
+	downloadProgress.active = false
+	downloadProgress.done = true
+	downloadProgress.received = received
+	downloadProgress.total = total
+	downloadProgress.mu.Unlock()
+
+	return map[string]any{
+		"ok":      true,
+		"path":    dst,
+		"received": received,
+		"total":   total,
+	}, nil
+}
+
+// GetYtdlpDownloadProgress returns the current download state for the UI bar.
+func (SettingsService) GetYtdlpDownloadProgress(ctx context.Context) (map[string]any, error) {
+	downloadProgress.mu.Lock()
+	defer downloadProgress.mu.Unlock()
+	pct := 0.0
+	if downloadProgress.total > 0 {
+		pct = float64(downloadProgress.received) / float64(downloadProgress.total) * 100
+	}
+	return map[string]any{
+		"active":   downloadProgress.active,
+		"done":     downloadProgress.done,
+		"error":    downloadProgress.err,
+		"received": downloadProgress.received,
+		"total":    downloadProgress.total,
+		"percent":  pct,
+	}, nil
 }
 
 func (SettingsService) TestMSTranslator(ctx context.Context, key, endpoint, region string) error {

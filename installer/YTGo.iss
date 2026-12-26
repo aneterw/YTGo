@@ -1,8 +1,8 @@
 ; YTGo installer (Inno Setup 6)
-; Build: ISCC installer\YTGo.iss  (from the repo root, after running build.ps1 -Version 0.7.3)
+; Build: ISCC installer\YTGo.iss  (from the repo root, after running build.ps1 -Version 0.7.4)
 
 #define MyAppName "YTGo"
-#define MyAppVersion "0.7.3"
+#define MyAppVersion "0.7.4"
 #define MyAppPublisher "aneterw"
 #define MyAppURL "https://github.com/aneterw/YTGo"
 #define MyAppExeName "ytgo.exe"

@@ -98,34 +98,6 @@ func (LoginService) GetAuthURL(ctx context.Context) (string, error) {
 	return yt.GetAuthURL(oauthState), nil
 }
 
-// OpenExternal opens a URL in the system default browser (not the app's
-// WebView2). OAuth needs this: the WebView2 popup's network layer can eat
-// localhost redirects (the "Server unavailable / 404" page), so the auth
-// flow runs in a real browser instead.
-func (LoginService) OpenExternal(ctx context.Context, url string) error {
-	log.Printf("[Login] OpenExternal: %s", url)
-	// explorer.exe is the most reliable way to open the default browser on Windows.
-	// Fall back to rundll32 if explorer refuses.
-	cmds := [][]string{
-		{"explorer", url},
-		{"rundll32", "url.dll,FileProtocolHandler", url},
-	}
-	var lastErr error
-	for _, c := range cmds {
-		log.Printf("[Login] trying external browser: %s", strings.Join(c, " "))
-		cmd := exec.Command(c[0], c[1:]...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		if err := cmd.Start(); err != nil {
-			lastErr = err
-			log.Printf("[Login] %s failed: %v", strings.Join(c, " "), err)
-			continue
-		}
-		log.Printf("[Login] external browser launched OK")
-		return nil
-	}
-	return lastErr
-}
-
 func (LoginService) StartOAuthLogin(ctx context.Context) (string, error) {
 	if !yt.OAuthCredentialsConfigured() {
 		return "", fmt.Errorf("請先在設定中填入 OAuth Client ID 與 Client Secret 並儲存設定")
@@ -176,24 +148,18 @@ func (LoginService) StartOAuthLogin(ctx context.Context) (string, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		log.Printf("[Login] OAuth callback: path=%s hasCode=%v stateMatch=%v error=%q",
-			r.URL.Path, q.Get("code") != "", q.Get("state") == state, q.Get("error"))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if e := q.Get("error"); e != "" {
-			log.Printf("[Login] OAuth callback Google error: %s %s", e, q.Get("error_description"))
+		if e := r.URL.Query().Get("error"); e != "" {
 			_, _ = io.WriteString(w, "<h2>授權失敗</h2><p>"+htmlEscape(e)+"</p><p>請關閉此視窗並返回 YTGo。</p>")
 			setOAuthFlow(gen, "error", "Google 授權失敗: "+e)
 			return
 		}
-		code := q.Get("code")
-		if code == "" || q.Get("state") != state {
-			log.Printf("[Login] OAuth callback rejected: codeEmpty=%v stateMismatch=%v", code == "", q.Get("state") != state)
+		code := r.URL.Query().Get("code")
+		if code == "" || r.URL.Query().Get("state") != state {
 			_, _ = io.WriteString(w, "<h2>授權失敗</h2><p>無效的授權回應，請返回 YTGo 重試。</p>")
 			setOAuthFlow(gen, "error", "無效的 OAuth 回應，請重新登入")
 			return
 		}
-		log.Printf("[Login] OAuth callback accepted, exchanging code for token")
 		_, _ = io.WriteString(w, "<h2>授權成功</h2><p>請關閉此視窗並返回 YTGo。</p>")
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
@@ -206,11 +172,9 @@ func (LoginService) StartOAuthLogin(ctx context.Context) (string, error) {
 
 	ln, err := net.Listen("tcp", ":"+port)
 	if err != nil {
-		log.Printf("[Login] callback server listen on :%s failed: %v", port, err)
 		setOAuthFlow(gen, "error", "無法啟動本機回調伺服器: "+err.Error())
 		return "", fmt.Errorf("無法監聽連接埠 %s（請確認沒有其他程式佔用）: %w", port, err)
 	}
-	log.Printf("[Login] callback server listening on :%s%s", port, u.Path)
 	srv := &http.Server{Handler: mux}
 	oauthFlow.mu.Lock()
 	oauthFlow.server = srv
@@ -220,13 +184,10 @@ func (LoginService) StartOAuthLogin(ctx context.Context) (string, error) {
 	go func() {
 		select {
 		case code := <-codeCh:
-			log.Printf("[Login] OAuth code received, exchanging for token")
 			ctx2, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			if err := exchangeAndStore(ctx2, code); err != nil {
-				log.Printf("[Login] OAuth token exchange FAILED: %v", err)
 				setOAuthFlow(gen, "error", "OAuth 登入失敗: "+err.Error())
 			} else {
-				log.Printf("[Login] OAuth token exchange OK")
 				setOAuthFlow(gen, "success", "OAuth 登入成功，官方訂閱已匯入")
 			}
 			cancel()
@@ -279,6 +240,53 @@ func (LoginService) HandleCallback(ctx context.Context, code, state string) (map
 		return nil, err
 	}
 	return map[string]string{"status": "success"}, nil
+}
+
+// CompleteOAuthManual lets the user finish OAuth by pasting the authorization
+// code they got from the browser consent page. This bypasses the local
+// http://localhost:8080/callback callback server entirely, which is needed on
+// machines where WebView2 intercepts localhost requests and returns
+// "Server unavailable / 404 Not Found" instead of forwarding them to the Go
+// backend.
+func (LoginService) CompleteOAuthManual(ctx context.Context, code string) (map[string]string, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, fmt.Errorf("授權 code 不能為空")
+	}
+	if err := exchangeAndStore(ctx, code); err != nil {
+		log.Printf("[Login] manual code exchange FAILED: %v", err)
+		return nil, err
+	}
+	log.Printf("[Login] manual code exchange OK")
+	return map[string]string{"status": "success"}, nil
+}
+
+// OpenExternal opens a URL in the system default browser (not the app's
+// WebView2). Used as a fallback when the localhost:8080 callback is
+// intercepted by WebView2 and the OAuth code cannot be received through the
+// local callback server.
+func (LoginService) OpenExternal(ctx context.Context, url string) error {
+	log.Printf("[Login] OpenExternal: %s", url)
+	// explorer.exe is the most reliable way to open the default browser on
+	// Windows. Fall back to rundll32 if explorer refuses.
+	cmds := [][]string{
+		{"explorer", url},
+		{"rundll32", "url.dll,FileProtocolHandler", url},
+	}
+	var lastErr error
+	for _, c := range cmds {
+		log.Printf("[Login] trying external browser: %s", strings.Join(c, " "))
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err := cmd.Start(); err != nil {
+			lastErr = err
+			log.Printf("[Login] %s failed: %v", strings.Join(c, " "), err)
+			continue
+		}
+		log.Printf("[Login] external browser launched OK")
+		return nil
+	}
+	return lastErr
 }
 
 func (LoginService) RefreshTokenIfNeeded(ctx context.Context) (*config.OAuthToken, error) {
@@ -429,24 +437,6 @@ func (LoginService) SetOAuthConfig(ctx context.Context, oauthCfg *OAuthConfig) e
 	}
 	yt.SyncOAuthConfig()
 	return nil
-}
-
-// CompleteOAuthManual lets the user finish OAuth by pasting the authorization
-// code they got from the browser (after the Google consent page redirects to
-// localhost:8080/callback). This bypasses the local callback server entirely,
-// which is needed when the WebView2 popup or the system browser can't reach
-// localhost (the "Server unavailable / 404" problem).
-func (LoginService) CompleteOAuthManual(ctx context.Context, code string) (map[string]string, error) {
-	code = strings.TrimSpace(code)
-	if code == "" {
-		return nil, fmt.Errorf("授權 code 不能為空")
-	}
-	if err := exchangeAndStore(ctx, code); err != nil {
-		log.Printf("[Login] manual code exchange FAILED: %v", err)
-		return nil, err
-	}
-	log.Printf("[Login] manual code exchange OK")
-	return map[string]string{"status": "success"}, nil
 }
 
 func (LoginService) GetVisitorData(ctx context.Context) (string, error) {

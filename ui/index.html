@@ -777,15 +777,12 @@
               </div>
               <div class="setting-control">
                 <button class="btn btn-primary" id="oauthLoginBtn" data-i18n="settings.oauth_login">OAuth 登入</button>
-                <button class="btn btn-secondary" id="oauthShowUrlBtn" style="margin-left:8px;">顯示授權連結</button>
+                <button class="btn btn-secondary" id="oauthManualBtn" style="margin-left:8px;display:none;">手動輸入 Code</button>
                 <span id="oauthStatus" style="color:var(--fg-muted);font-size:12px;"></span>
-                <div id="oauthUrlBox" style="margin-top:8px;padding:8px;border:1px solid var(--border);background:var(--input-bg);border-radius:6px;display:none;">
-                  <div style="font-size:12px;color:var(--fg-muted);margin-bottom:4px;">1️⃣ 將以下連結貼到 Chrome/Edge 完成 Google 授權：</div>
-                  <input type="text" id="oauthUrlText" readonly style="width:100%;font-size:11px;margin-bottom:4px;">
-                  <button class="btn btn-secondary" id="oauthCopyBtn" style="font-size:11px;padding:2px 8px;margin-right:6px;">複製連結</button>
-                  <div style="font-size:12px;color:var(--fg-muted);margin-top:6px;margin-bottom:2px;">2️⃣ 授權完成後，瀏覽器會跳到 localhost:8080/callback，把網址列 code= 後面的字串貼下來：</div>
+                <div id="oauthManualBox" style="margin-top:8px;padding:8px;border:1px solid var(--border);background:var(--input-bg);border-radius:6px;display:none;">
+                  <div style="font-size:12px;color:var(--fg-muted);margin-bottom:4px;">如果本機回調失敗（顯示 404），請將下方連結貼到 Chrome/Edge 完成 Google 授權，然後把網址列 code= 後面的字串貼下來：</div>
                   <input type="text" id="oauthManualCode" placeholder="貼入授權 Code..." style="width:100%;font-size:11px;margin-bottom:4px;">
-                  <button class="btn btn-primary" id="oauthManualBtn" style="font-size:11px;padding:2px 8px;">確認登入</button>
+                  <button class="btn btn-primary" id="oauthManualConfirmBtn" style="font-size:11px;padding:2px 8px;">確認登入</button>
                 </div>
               </div>
             </div>
@@ -1275,25 +1272,22 @@
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.version">版本</span>
-                <span class="setting-label-desc" id="aboutVersionDesc">0.7.2</span>
+                <span class="setting-label-desc">Build ID: 2026-12-10e</span>
               </div>
             </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.author">作者</span>
-                <span class="setting-label-desc">aneterw</span>
               </div>
             </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.github">GitHub</span>
-                <a class="setting-link" href="https://github.com/aneterw/YTGo" target="_blank" style="color:var(--accent);">github.com/aneterw/YTGo</a>
               </div>
             </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.license">授權</span>
-                <span class="setting-label-desc">MIT License</span>
               </div>
             </div>
           </div>

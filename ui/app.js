@@ -2442,8 +2442,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   mygo.call('SearchService.BuildID').then(id => {
     console.log('YTGo build:', id);
     showToast(`YTGo ${id} 已啟動`, 'info');
-    const v = document.getElementById('aboutVersionDesc');
-    if (v && id) v.textContent = id;
   }).catch(() => {});
 
   console.log('DEBUG: Script executing, about to check DOM');
@@ -2696,33 +2694,51 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (btn) btn.disabled = true;
       if (statusEl) statusEl.textContent = '正在啟動 OAuth 登入…';
       const url = await mygo.call('LoginService.StartOAuthLogin');
-      // 這台 PC 的 WebView2 會攔住 localhost:8080/callback（顯示 404），
-      // 改為顯示授權連結 + 手動貼 code，完全繞過本機回調伺服器。
-      if (statusEl) statusEl.textContent = '請按「顯示授權連結」並貼到 Chrome/Edge 完成 Google 授權，完成後貼入 code 確認登入：';
+      window.open(url, '_blank', 'width=520,height=680');
+      if (statusEl) statusEl.textContent = '請在彈出的瀏覽器完成 Google 授權，完成後返回 YTGo…';
       showToast('請在瀏覽器完成 Google 授權', 'info');
-      const showBtn = document.getElementById('oauthShowUrlBtn');
-      const urlBox = document.getElementById('oauthUrlBox');
-      const urlText = document.getElementById('oauthUrlText');
-      const copyBtn = document.getElementById('oauthCopyBtn');
-      const manualCode = document.getElementById('oauthManualCode');
+
       const manualBtn = document.getElementById('oauthManualBtn');
-      if (showBtn) showBtn.style.display = 'inline-block';
-      if (showBtn) showBtn.onclick = () => {
-        if (urlText) urlText.value = url;
-        if (urlBox) urlBox.style.display = 'block';
-        if (statusEl) statusEl.textContent = '請將授權連結貼到 Chrome/Edge 完成 Google 授權，完成後貼入 code 確認登入：';
-      };
-      if (copyBtn) copyBtn.onclick = async () => {
-        if (!urlText) return;
+      const manualBox = document.getElementById('oauthManualBox');
+      const manualCode = document.getElementById('oauthManualCode');
+      const manualConfirm = document.getElementById('oauthManualConfirmBtn');
+
+      const deadline = Date.now() + 5 * 60 * 1000;
+      const poll = async () => {
         try {
-          await navigator.clipboard.writeText(urlText.value);
-          showToast('授權連結已複製，請貼到 Chrome/Edge 開啟', 'success');
-        } catch (e) {
-          urlText.select();
-          showToast('複製失敗，請手動選取並複製連結', 'error');
+          const res = await mygo.call('LoginService.GetOAuthLoginStatus');
+          if (res && res.status === 'success') {
+            if (statusEl) statusEl.textContent = res.message || '登入成功';
+            showToast('OAuth 登入成功，官方訂閱已匯入', 'success');
+            finish();
+            await loadSettings();
+            await loadYTSubscriptions();
+            return;
+          }
+          if (res && res.status === 'error') {
+            // 本機回調失敗（例如 WebView2 攜 localhost:8080 顯示 404），
+            // 顯示手動輸入 Code 的後備方案。
+            if (manualBtn) manualBtn.style.display = 'inline-block';
+            if (statusEl) statusEl.textContent = '本機回調失敗，請點「手動輸入 Code」以授權連結完成登入：';
+            showToast('本機回調失敗，可改用手動輸入 Code 登入', 'warning');
+            finish();
+            return;
+          }
+        } catch (e) {}
+        if (Date.now() > deadline) {
+          if (statusEl) statusEl.textContent = 'OAuth 登入逾時，請重試';
+          finish();
+          return;
         }
+        setTimeout(poll, 1000);
       };
-      if (manualBtn) manualBtn.onclick = async () => {
+      setTimeout(poll, 1000);
+
+      if (manualBtn) manualBtn.onclick = () => {
+        if (manualBox) manualBox.style.display = 'block';
+        if (statusEl) statusEl.textContent = '請將授權連結貼到 Chrome/Edge 完成 Google 授權，然後把 code= 後面的字串貼下來：';
+      };
+      if (manualConfirm) manualConfirm.onclick = async () => {
         const code = manualCode ? manualCode.value.trim() : '';
         if (!code) { showToast('請先貼入授權 Code', 'error'); return; }
         if (statusEl) statusEl.textContent = '正在以授權 Code 登入…';
@@ -2738,34 +2754,6 @@ document.addEventListener('DOMContentLoaded', async () => {
           showToast('OAuth 登入失敗: ' + (e.message || String(e)), 'error');
         }
       };
-
-      const deadline = Date.now() + 5 * 60 * 1000;
-      const poll = async () => {
-        try {
-          const res = await mygo.call('LoginService.GetOAuthLoginStatus');
-          if (res && res.status === 'success') {
-            if (statusEl) statusEl.textContent = res.message || '登入成功';
-            showToast('OAuth 登入成功，官方訂閱已匯入', 'success');
-            finish();
-            await loadSettings();
-            await loadYTSubscriptions();
-            return;
-          }
-          if (res && res.status === 'error') {
-            if (statusEl) statusEl.textContent = res.message || 'OAuth 登入失敗';
-            showToast(res.message || 'OAuth 登入失敗', 'error');
-            finish();
-            return;
-          }
-        } catch (e) {}
-        if (Date.now() > deadline) {
-          if (statusEl) statusEl.textContent = 'OAuth 登入逾時，請重試';
-          finish();
-          return;
-        }
-        setTimeout(poll, 1000);
-      };
-      setTimeout(poll, 1000);
     } catch (e) {
       finish();
       if (statusEl) statusEl.textContent = e.message || String(e);

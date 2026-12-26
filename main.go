@@ -27,7 +27,7 @@ var frontend embed.FS
 
 // var (not const) so build.ps1's -ldflags "-X main.buildID=..." can stamp
 // the release version; -X only overrides package-level string variables.
-var buildID = "2026-12-10e"
+var buildID = "0.7.3"
 
 func main() {
 	// app.log: keep a file copy of log output so post-mortem diagnosis is
@@ -59,6 +59,7 @@ func main() {
 	mygo.Bind(service.LoginService{})
 	mygo.Bind(service.SummaryService{})
 	mygo.Bind(service.TTSService{})
+	mygo.Bind(service.UpdateService{})
 
 	go func() {
 		ctx := context.Background()

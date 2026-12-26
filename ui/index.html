@@ -100,6 +100,12 @@
     .user-btn.has-avatar .header-login-dot { position: absolute; right: 0; bottom: 0; margin: 0; width: 9px; height: 9px; border: 2px solid var(--bg-secondary); box-sizing: content-box; }
     .header-login-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; display: none; flex-shrink: 0; border: 1px solid var(--border); }
 
+    /* Update badge — sits next to the search box; clicking opens the update dialog */
+    .update-badge { display: none; align-items: center; gap: 6px; padding: 9px 15px; border-radius: 100px; background: color-mix(in srgb, var(--accent) 16%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); color: var(--accent); font-size: 13px; font-weight: 700; white-space: nowrap; cursor: pointer; transition: all 0.15s; flex-shrink: 0; }
+    .update-badge.show { display: inline-flex; }
+    .update-badge:hover { background: color-mix(in srgb, var(--accent) 30%, transparent); box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 35%, transparent); }
+    .update-badge svg { width: 15px; height: 15px; flex-shrink: 0; }
+
     /* Main Content */
     .main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
     .tabs { display: flex; gap: 4px; padding: 12px 24px 0; background: var(--bg-primary); border-bottom: 1px solid var(--border); position: sticky; top: 72px; z-index: 50; }
@@ -490,6 +496,10 @@
             <div class="kw-dropdown" id="keywordDropdown" style="display:none;"></div>
           </div>
         </div>
+        <button type="button" class="update-badge" id="updateBadge" title="" data-i18n-title="update.badge_title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          <span id="updateBadgeText"></span>
+        </button>
       </div>
       <div class="header-right">
         <button class="icon-btn" id="themeBtn" aria-label="切換主題" title="切換主題">
@@ -1272,22 +1282,34 @@
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.version">版本</span>
-                <span class="setting-label-desc">Build ID: 2026-12-10e</span>
+                <span class="setting-label-desc" id="aboutVersion">Build ID: 2026-12-10e</span>
               </div>
             </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.author">作者</span>
+                <span class="setting-label-desc">Aneter (aneterw)</span>
               </div>
             </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.github">GitHub</span>
+                <a class="setting-label-desc" href="https://github.com/aneterw/YTGo" target="_blank" rel="noopener" style="color:var(--accent);">github.com/aneterw/YTGo</a>
               </div>
             </div>
             <div class="setting-row">
               <div class="setting-label">
                 <span class="setting-label-title" data-i18n="about.license">授權</span>
+                <span class="setting-label-desc">MIT License</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-label">
+                <span class="setting-label-title" data-i18n="update.check_title">檢查更新</span>
+                <span class="setting-label-desc" data-i18n="update.check_desc">檢查是否有新版本可供安裝</span>
+              </div>
+              <div class="setting-control">
+                <button class="btn btn-secondary" type="button" id="checkUpdateBtn" data-i18n="update.check_btn">檢查更新</button>
               </div>
             </div>
           </div>
@@ -1397,6 +1419,33 @@
           <button class="modal-close" id="validateClose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
         </div>
         <div id="validateContent"></div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="updateModal">
+      <div class="modal">
+        <div class="modal-header">
+          <h3 class="modal-title" data-i18n="update.modal_title">發現新版本</h3>
+          <button class="modal-close" id="updateClose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div id="updateInfo">
+            <div style="font-size:15px;font-weight:700;margin-bottom:6px;" id="updateVersionText"></div>
+            <div style="font-size:13px;color:var(--fg-muted);" id="updateSizeText"></div>
+            <div style="font-size:13px;color:var(--fg-muted);margin-top:10px;" data-i18n="update.modal_desc">下載完成後將自動安裝並重新啟動 YTGo（需要系統管理員權限）。</div>
+          </div>
+          <div id="updateProgressWrap" style="display:none;">
+            <div style="height:8px;border-radius:4px;background:var(--bg-tertiary);overflow:hidden;">
+              <div id="updateProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s;"></div>
+            </div>
+            <div style="font-size:12.5px;color:var(--fg-muted);margin-top:6px;" id="updateProgressText">0%</div>
+          </div>
+          <div id="updateError" style="display:none;font-size:13px;color:var(--error);"></div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button class="btn btn-secondary" type="button" id="updateCancelBtn" data-i18n="dialog.cancel">取消</button>
+            <button class="btn btn-primary" type="button" id="updateConfirmBtn" data-i18n="update.confirm">立即更新</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

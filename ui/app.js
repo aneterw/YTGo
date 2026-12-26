@@ -2414,6 +2414,115 @@ function formatDuration(sec) {
   return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }
 
+// ── Updater ───────────────────────────────────────────────────────────────
+// Startup silently checks GitHub Releases; if newer, only the badge next to
+// the search box appears. The update dialog (shared by the badge and the
+// About page's 檢查更新 button) is the only place that actually installs.
+const updater = { info: null, polling: 0 };
+let currentBuildID = '';
+
+function fetchUpdateInfo() {
+  return mygo.call('UpdateService.CheckForUpdate').then(info => {
+    updater.info = (info && info.available && info.url) ? info : null;
+    return updater.info;
+  });
+}
+
+function formatBytes(n) {
+  if (!n) return '';
+  const mb = n / (1024 * 1024);
+  return mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB';
+}
+
+function showUpdateBadge(info) {
+  const badge = document.getElementById('updateBadge');
+  if (!badge) return;
+  document.getElementById('updateBadgeText').textContent = `${i18n.t('update.badge')} v${info.version}`;
+  badge.classList.add('show');
+}
+
+function openUpdateModal() {
+  const info = updater.info;
+  if (!info) return;
+  document.getElementById('updateVersionText').textContent = `v${info.version}`;
+  document.getElementById('updateSizeText').textContent =
+    `${i18n.t('update.current')} ${currentBuildID || '?'} · ${formatBytes(info.size)}`;
+  document.getElementById('updateInfo').style.display = '';
+  document.getElementById('updateProgressWrap').style.display = 'none';
+  document.getElementById('updateError').style.display = 'none';
+  document.getElementById('updateProgressBar').style.width = '0%';
+  document.getElementById('updateProgressText').textContent = '';
+  const confirmBtn = document.getElementById('updateConfirmBtn');
+  confirmBtn.disabled = false;
+  confirmBtn.textContent = i18n.t('update.confirm');
+  document.getElementById('updateCancelBtn').disabled = false;
+  showModal('updateModal');
+}
+
+function resetUpdateDialog(errMsg) {
+  if (updater.polling) { clearInterval(updater.polling); updater.polling = 0; }
+  document.getElementById('updateInfo').style.display = '';
+  document.getElementById('updateProgressWrap').style.display = 'none';
+  const confirmBtn = document.getElementById('updateConfirmBtn');
+  confirmBtn.disabled = false;
+  confirmBtn.textContent = i18n.t('update.confirm');
+  document.getElementById('updateCancelBtn').disabled = false;
+  const errEl = document.getElementById('updateError');
+  if (errMsg) {
+    errEl.textContent = `${i18n.t('update.failed')}: ${errMsg}`;
+    errEl.style.display = '';
+  } else {
+    errEl.style.display = 'none';
+  }
+}
+
+// Download the installer while polling progress; the backend spawns the
+// hidden install helper and exits the app once the download completes.
+function startUpdate() {
+  const confirmBtn = document.getElementById('updateConfirmBtn');
+  confirmBtn.disabled = true;
+  document.getElementById('updateCancelBtn').disabled = true;
+  confirmBtn.textContent = i18n.t('update.downloading');
+  document.getElementById('updateInfo').style.display = 'none';
+  document.getElementById('updateProgressWrap').style.display = '';
+  document.getElementById('updateError').style.display = 'none';
+
+  mygo.call('UpdateService.DownloadAndInstall').catch(err => {
+    resetUpdateDialog(err);
+  });
+
+  if (updater.polling) clearInterval(updater.polling);
+  updater.polling = setInterval(() => {
+    mygo.call('UpdateService.GetProgress').then(p => {
+      const pct = Math.max(0, Math.min(100, Math.round(p.percent || 0)));
+      document.getElementById('updateProgressBar').style.width = pct + '%';
+      document.getElementById('updateProgressText').textContent =
+        `${i18n.t('update.downloading')} ${pct}%`;
+      if (p.error) {
+        resetUpdateDialog(p.error);
+      } else if (p.done) {
+        if (updater.polling) { clearInterval(updater.polling); updater.polling = 0; }
+        document.getElementById('updateProgressText').textContent = i18n.t('update.installing');
+        document.getElementById('updateCancelBtn').disabled = true;
+      }
+    }).catch(() => {});
+  }, 400);
+}
+
+function checkUpdatesFromSettings() {
+  fetchUpdateInfo().then(info => {
+    if (info) openUpdateModal();
+    else showToast(i18n.t('update.uptodate'), 'success');
+  }).catch(err => showToast(`${i18n.t('update.failed')}: ${err}`, 'error'));
+}
+
+// Silent startup check: badge only, no dialog, no error toasts.
+function runStartupUpdateCheck() {
+  fetchUpdateInfo().then(info => {
+    if (info) showUpdateBadge(info);
+  }).catch(() => {});
+}
+
 // Event listeners
 document.addEventListener('DOMContentLoaded', async () => {
   console.log('=== YTGo JS START ===');
@@ -2440,9 +2549,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   restoreLastSummary();
 
   mygo.call('SearchService.BuildID').then(id => {
+    currentBuildID = id;
+    const aboutVer = document.getElementById('aboutVersion');
+    if (aboutVer) aboutVer.textContent = `Build ID: ${id}`;
     console.log('YTGo build:', id);
     showToast(`YTGo ${id} 已啟動`, 'info');
   }).catch(() => {});
+
+  // Silently look for a newer release; only the badge next to the search box
+  // shows up — nothing happens until the user clicks it.
+  runStartupUpdateCheck();
+
+  bindEvent('updateBadge', 'click', openUpdateModal);
+  bindEvent('updateCancelBtn', 'click', () => hideModal('updateModal'));
+  bindEvent('updateClose', 'click', () => hideModal('updateModal'));
+  bindEvent('updateConfirmBtn', 'click', startUpdate);
+  bindEvent('checkUpdateBtn', 'click', checkUpdatesFromSettings);
 
   console.log('DEBUG: Script executing, about to check DOM');
   setTimeout(() => {
